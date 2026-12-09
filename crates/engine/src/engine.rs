@@ -370,9 +370,6 @@ impl Engine {
     }
 
     fn save(&self, job: &Job, kind: &str, evidence: Value) -> Result<()> {
-        if job.state == State::Cancelled && kind != "cancelled_before_maintenance" {
-            self.target.release(job)?;
-        }
         let tx = self.manager.unchecked_transaction()?;
         store::save(&tx, job, kind, evidence)?;
         tx.commit()?;
@@ -437,6 +434,11 @@ impl Engine {
                 } else {
                     "administrator"
                 };
+                self.save(
+                    &job,
+                    "maintenance_authorization_requested",
+                    json!({"boot":obs.boot,"actor":actor,"mode":mode,"note":note}),
+                )?;
                 self.target.authorize(&job, record, &attestation)?;
                 job.maintenance = Some(attestation);
                 job.state = State::Reconciling;
@@ -462,9 +464,8 @@ impl Engine {
                         && job.verified_boot == Some(obs.boot),
                     "post-update evidence changed; inspect before starting protection restore"
                 );
-                self.target.release(&job)?;
                 job.maintenance = None;
-                job.state = State::AwaitingRestoredBoot;
+                job.state = State::ReleasingForRestore;
                 (
                     "commit_and_restore",
                     if matches!(gate, Gate::SavedAndRestore) {
@@ -491,7 +492,75 @@ impl Engine {
             json!({"device":obs.device,"boot":obs.boot,"actor":actor,"note":note,
             "mode":mode,"evidence_kind":"operator_attested"}),
         )?;
+        if job.state == State::ReleasingForRestore {
+            self.release_reservation(&mut job)?;
+        }
         Ok(job)
+    }
+
+    /// Both transitions revoke a grant idempotently. The manager already committed the
+    /// operator's decision, so losing an acknowledgement cannot dispatch another update.
+    fn release_reservation(&self, job: &mut Job) -> Result<()> {
+        let (next, event) = match job.state {
+            State::Cancelling => (State::Cancelled, "cancelled_at_checkpoint"),
+            State::ReleasingForRestore => (
+                State::AwaitingRestoredBoot,
+                "restore_authorization_released",
+            ),
+            _ => bail!("no pending release"),
+        };
+        match self.target.release(job) {
+            Ok(Some(())) => {
+                job.offline_since = None;
+                job.state = next;
+                self.save(job,event,json!({"verified_boot":job.verified_boot,"resolved":job.reconciled,"protection":"inspect_device"}))
+            }
+            Ok(None) => {
+                let t = now()?;
+                let seconds = reconnect_seconds(&self.plan(&job.plan_id)?.plan);
+                if let Some(start) = job.offline_since {
+                    if t >= start.saturating_add(seconds) {
+                        self.attention(
+                            job,
+                            "runner release unconfirmed before deadline",
+                            json!({"since":start}),
+                        )?;
+                    }
+                } else {
+                    job.offline_since = Some(t);
+                    self.save(
+                        job,
+                        "release_pending_offline",
+                        json!({"deadline":t+seconds}),
+                    )?;
+                }
+                Ok(())
+            }
+            Err(e) => self.attention(
+                job,
+                "runner release unconfirmed",
+                json!({"reason":e.to_string()}),
+            ),
+        }
+    }
+
+    fn begin_cancellation(&self, job: &mut Job, kind: &str, evidence: Value) -> Result<()> {
+        // Old databases may have only the acknowledged gate event.
+        let authorized:bool=self.manager.query_one(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE job_id=? AND kind IN ('maintenance_authorization_requested','maintenance_ready'))",
+            [&job.id],|r|r.get(0))?;
+        job.cancel_requested = true;
+        job.paused = true;
+        job.state = if authorized {
+            State::Cancelling
+        } else {
+            State::Cancelled
+        };
+        self.save(job, kind, evidence)?;
+        if authorized {
+            self.release_reservation(job)?;
+        }
+        Ok(())
     }
 
     pub fn pause(&self, id: &str, paused: bool) -> Result<Job> {
@@ -568,6 +637,8 @@ impl Engine {
             bail!("changed catalog requires a new plan and approval");
         } else {
             job.state = match job.suspended_state {
+                Some(State::ReleasingForRestore) => State::ReleasingForRestore,
+                Some(State::Cancelling) => State::Cancelling,
                 Some(State::PersistenceCheck | State::AwaitingRestoredBoot) => {
                     State::AwaitingRestoredBoot
                 }
@@ -577,53 +648,41 @@ impl Engine {
         job.suspended_state = None;
         job.protection = None;
         job.maintenance = None;
-        self.save(&job,"exception_resolution",json!({"actor":actor,"reason":note,"close":close,
-            "observed":report.snapshot,"receipt":report.receipt,"intent":job.intent,"remaining_targets":self.plan(&job.plan_id)?.plan.targets}))?;
+        let evidence = json!({"actor":actor,"reason":note,"close":close,"observed":report.snapshot,"receipt":report.receipt,
+            "intent":job.intent,"remaining_targets":self.plan(&job.plan_id)?.plan.targets});
+        if close {
+            job.intent = None;
+            self.begin_cancellation(&mut job, "exception_resolution", evidence)?;
+        } else {
+            self.save(&job, "exception_resolution", evidence)?;
+        }
         Ok(job)
     }
 
     pub fn cancel(&self, id: &str, actor: &str) -> Result<Job> {
         check_actor(actor)?;
         let mut job = self.job(id)?;
-        let started: bool = self.manager.query_one(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE job_id=? AND kind='maintenance_ready')",
-            [id],
-            |r| r.get(0),
-        )?;
-        if job.intent.is_some() && matches!(job.state, State::Installing | State::Rebooting) {
-            job.cancel_requested = true;
-            job.paused = true;
-            self.save(
-                &job,
-                "cancel_requested",
-                json!({"actor":actor,"in_flight":job.intent}),
-            )?;
-            return Ok(job);
-        }
-        if started
-            && job.state != State::AwaitingMaintenance
-            && !job.finished()
-            && job.intent.is_none()
-            && job.state != State::NeedsAttention
-        {
-            job.state = State::Cancelled;
-            self.save(
-                &job,
-                "cancelled_at_checkpoint",
-                json!({"actor":actor,"protection":"inspect_device","resolved":job.reconciled}),
-            )?;
+        if job.state == State::Cancelling || job.state == State::Cancelled {
             return Ok(job);
         }
         ensure!(
-            job.state == State::AwaitingMaintenance && !started,
-            "cancel is available before maintenance starts; pause and inspect active work"
+            !job.finished() && job.state != State::NeedsAttention,
+            "closed job or investigation required"
         );
-        job.state = State::Cancelled;
-        self.save(
-            &job,
-            "cancelled_before_maintenance",
-            json!({"actor":actor,"protection":"unconfirmed"}),
-        )?;
+        let evidence = json!({"actor":actor,"in_flight":job.intent,"resolved":job.reconciled,"protection":"inspect_device"});
+        if job.intent.is_some() {
+            ensure!(
+                matches!(job.state, State::Installing | State::Rebooting),
+                "unresolved action requires investigation"
+            );
+            if !job.cancel_requested {
+                job.cancel_requested = true;
+                job.paused = true;
+                self.save(&job, "cancel_requested", evidence)?;
+            }
+        } else {
+            self.begin_cancellation(&mut job, "cancel_requested", evidence)?;
+        }
         Ok(job)
     }
 
@@ -631,6 +690,12 @@ impl Engine {
     pub fn step(&self, id: &str) -> Result<Job> {
         let mut job = self.job(id)?;
         if job.finished() || matches!(job.state, State::NeedsAttention | State::AwaitingReplan) {
+            return Ok(job);
+        }
+        if job.state == State::Cancelling
+            || (job.state == State::ReleasingForRestore && !job.paused)
+        {
+            self.release_reservation(&mut job)?;
             return Ok(job);
         }
         let record = self.plan(&job.plan_id)?;
@@ -938,14 +1003,12 @@ impl Engine {
             job.maintenance = None;
             job.state = State::AwaitingMaintenance;
         }
+        let evidence = json!({"request":request,"receipt":receipt,"observed":obs});
         if job.cancel_requested {
-            job.state = State::Cancelled;
+            self.begin_cancellation(job, "action_reconciled", evidence)
+        } else {
+            self.save(job, "action_reconciled", evidence)
         }
-        self.save(
-            job,
-            "action_reconciled",
-            json!({"request":request,"receipt":receipt,"observed":obs}),
-        )
     }
 
     fn verify_restored(

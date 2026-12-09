@@ -186,7 +186,8 @@ pub(crate) struct RunnerReport {
 pub(crate) trait Transport {
     fn observe(&self, request: Option<&Request>) -> Result<Option<RunnerReport>>;
     fn submit(&self, request: &Request) -> Result<Receipt>;
-    fn release(&self, job: &Job) -> Result<()>;
+    /// None means offline. An authenticated refusal is an error.
+    fn release(&self, job: &Job) -> Result<Option<()>>;
     fn authorize(&self, job: &Job, plan: PlanRecord, gate: &Attestation) -> Result<()>;
 }
 
@@ -198,11 +199,13 @@ pub enum State {
     Installing,
     Rebooting,
     AwaitingProtectionRestore,
+    ReleasingForRestore,
     AwaitingRestoredBoot,
     PersistenceCheck,
     Completed,
     NeedsAttention,
     AwaitingReplan,
+    Cancelling,
     Cancelled,
 }
 

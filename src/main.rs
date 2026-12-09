@@ -401,12 +401,12 @@ fn poll(dir: &Path, managed: bool) -> Result<()> {
     };
     for id in engine.active_jobs()? {
         let job = engine.job(&id)?;
-        if managed && job.intent.is_none() {
+        if managed && job.intent.is_none() && job.state != State::Cancelling {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs() as i64;
             let due = match job.state {
-                State::Reconciling | State::PersistenceCheck => true,
+                State::Reconciling | State::ReleasingForRestore | State::PersistenceCheck => true,
                 State::AwaitingRestoredBoot => job
                     .last_observed_at
                     .is_none_or(|t| now.saturating_sub(t) >= 60),

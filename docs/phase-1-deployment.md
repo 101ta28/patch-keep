@@ -4,7 +4,7 @@
 
 ## 配布物と事前準備
 
-ZIP の `manager/` は管理 PC 用、`runner/` は対象 PC 用。外部から受領した場合は、信頼できる別経路で ZIP の SHA-256 を照合する。展開後、PowerShell で次を実行すると、各ファイルを同梱の一覧と照合できる。Windows PowerShell 5.1 でスクリプトを実行できること、組織の実行ポリシーとコードの配布方法が整合することを担当者が確認する。今回の配布物に Authenticode 署名は付いていない。
+ZIP の `manager/` は管理 PC 用、`runner/` は対象 PC 用。外部から受領した場合は、信頼できる別経路で ZIP の SHA-256 を照合する。展開後、PowerShell で次を実行すると、各ファイルを同梱の一覧と照合できる。Windows PowerShell 5.1 でスクリプトを実行できること、組織の実行ポリシーとコードの配布方法が整合することを担当者が確認する。今回の配布物に Authenticode 署名は付いていない。署名必須の環境では、組織で承認した署名済みスクリプトを用いて実行ファイルをビルドし、同じ内容のスクリプトを同梱する。
 
 ```powershell
 Get-Content -LiteralPath .\SHA256SUMS | ForEach-Object {
@@ -94,6 +94,6 @@ pk plan show $p.plan.id
 ## 中断、再開、調査
 
 - 表示用 CLI を閉じても daemon と、既に開始した対象 PC のタスクは独立している。管理 PC の再起動後は同じ状態ディレクトリで `daemon run` を再起動する。`status`、`show <job>`、`logs <job> --after <seq>` で継続位置を確認する。`logs --follow` は JSON Lines を出すため、上の関数を通さず `& $pk --state $state logs $j --follow` を使う。購読を閉じても更新は継続する。
-- `pause` は次の変更を保留する。`resume` は照合から再開する。`cancel` は実行中の処理を強制終了せず、受付と結果が判明した安全な境界で停止する。保護モードの復帰は担当者が確認する。
+- `pause` は次の変更を保留する。`resume` は照合から再開する。`cancel` は実行中の処理を強制終了せず、受付と結果が判明した安全な境界で停止する。通信断の間に取り消した場合は、管理側が要求を保存し、対象側の許可を回収できるまで端末を予約する。`cancelling` は回収待ちを表す。再接続期限を超えたら `needs_attention` へ移る。再接続後に `resolve` で照合を再開すると許可を回収する。予定再起動後のモード再確認待ちからも取り消せる。保護モードの復帰は担当者が確認する。
 - 新規候補や対象の差し替わりで `awaiting_replan` になったときは、先行 Job のログと保護状態を確認し、`resolve <job> --close --boot <boot> --note <調査結果>`。次の `plan create --policy <file> --after-job <先行job>` で関連付け、新しいダイジェストを承認する。
 - `needs_attention` は端末の予約を保持する。`resolve` は現在の端末・起動・受付と調査理由を再照合する。実行有無が不明な Action は終了扱いにできない。受付 DB の消失や WinRM・Runner の消失ではログを保存し、現地で処理・保護の状態を確認する。DB の削除や別 Job の投入で調査を打ち切らない。

@@ -184,7 +184,6 @@ fn new_boot_and_expired_attestation_require_reconfirmation() {
         lab.engine.step(&job.id).unwrap().state,
         State::AwaitingMaintenance
     );
-    assert!(lab.engine.cancel(&job.id, "op").is_err());
     let target = MockTarget::at(&lab.dir);
     target.change(MockChange::Boot).unwrap();
     assert!(
@@ -336,4 +335,121 @@ fn status_reader_sees_committed_records_while_manager_holds_dispatch_lock() {
             > seq
     );
     assert!(history.logs(&job.id, 0, 0).is_err());
+}
+
+#[test]
+fn cancelling_after_a_lost_maintenance_confirmation_revokes_the_runner_grant() {
+    let lab = Lab::new();
+    let rec = lab.engine.create_plan(30).unwrap();
+    lab.engine
+        .approve(&rec.plan.id, &rec.digest, "reviewer")
+        .unwrap();
+    let job = lab.engine.run(&rec.plan.id).unwrap();
+    lab.manager().execute_batch("CREATE TRIGGER lose_confirm BEFORE INSERT ON events WHEN NEW.kind='maintenance_ready' BEGIN SELECT RAISE(ABORT,'simulated crash'); END").unwrap();
+    assert!(
+        lab.engine
+            .confirm(
+                &job.id,
+                Gate::MaintenanceReady,
+                1,
+                "operator",
+                "administrator"
+            )
+            .is_err()
+    );
+    let has_grant = || {
+        lab.runner()
+            .query_one(
+                "SELECT json_type(body,'$.authorization')='object' FROM host",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+    };
+    assert!(has_grant());
+    lab.engine.cancel(&job.id, "operator").unwrap();
+    assert!(!has_grant());
+}
+
+#[test]
+fn a_lost_release_response_only_retries_revoking_the_grant() {
+    let lab = Lab::new();
+    let mut job = lab.ready();
+    let targets = lab.engine.plan(&job.plan_id).unwrap().plan.targets;
+    lab.runner()
+        .execute(
+            "UPDATE host SET body=json_set(body,'$.snapshot.installed',json(?))",
+            [serde_json::to_string(&targets).unwrap()],
+        )
+        .unwrap();
+    job.state = State::AwaitingProtectionRestore;
+    job.verified_boot = Some(1);
+    lab.save_fixture(&job);
+    lab.manager().execute_batch("CREATE TRIGGER lose_release BEFORE INSERT ON events WHEN NEW.kind='restore_authorization_released' BEGIN SELECT RAISE(ABORT,'simulated crash'); END").unwrap();
+    assert!(
+        lab.engine
+            .confirm(&job.id, Gate::CommitAndRestore, 1, "operator", "restoring")
+            .is_err()
+    );
+    assert_eq!(
+        lab.engine.job(&job.id).unwrap().state,
+        State::ReleasingForRestore
+    );
+    lab.manager()
+        .execute_batch("DROP TRIGGER lose_release")
+        .unwrap();
+    assert_eq!(
+        lab.engine.step(&job.id).unwrap().state,
+        State::AwaitingRestoredBoot
+    );
+    assert_eq!(lab.receipts(), 0);
+}
+
+#[test]
+fn crash_after_target_revocation_preserves_the_cancellation_checkpoint() {
+    let lab = Lab::new();
+    let job = lab.ready();
+    lab.manager().execute_batch("CREATE TRIGGER lost_cancel_ack BEFORE INSERT ON events WHEN NEW.kind='cancelled_at_checkpoint' BEGIN SELECT RAISE(ABORT,'simulated crash'); END").unwrap();
+    assert!(lab.engine.cancel(&job.id, "op").is_err());
+    assert_eq!(lab.engine.job(&job.id).unwrap().state, State::Cancelling);
+    assert_eq!(lab.engine.active_jobs().unwrap().len(), 1);
+    lab.manager()
+        .execute_batch("DROP TRIGGER lost_cancel_ack")
+        .unwrap();
+    drop(lab.engine);
+    let reopened = Engine::open(&lab.dir).unwrap();
+    assert_eq!(reopened.step(&job.id).unwrap().state, State::Cancelled);
+    assert!(reopened.active_jobs().unwrap().is_empty());
+    assert!(
+        reopened
+            .logs(&job.id)
+            .unwrap()
+            .iter()
+            .all(|e| e["kind"] != "send_intent")
+    );
+}
+
+#[test]
+fn offline_cancellation_timeout_resumes_only_the_pending_release() {
+    let lab = Lab::new();
+    let job = lab.ready();
+    let target = MockTarget::at(&lab.dir);
+    target.change(MockChange::Disconnect).unwrap();
+    let mut job = lab.engine.cancel(&job.id, "op").unwrap();
+    job.offline_since = Some(now().unwrap() - 1801);
+    lab.save_fixture(&job);
+    assert_eq!(
+        lab.engine.step(&job.id).unwrap().state,
+        State::NeedsAttention
+    );
+    target.change(MockChange::Reconnect).unwrap();
+    assert_eq!(
+        lab.engine
+            .resolve(&job.id, false, 1, "op", "identity and execution inspected")
+            .unwrap()
+            .state,
+        State::Cancelling
+    );
+    assert_eq!(lab.engine.step(&job.id).unwrap().state, State::Cancelled);
+    assert_eq!(lab.receipts(), 0);
 }

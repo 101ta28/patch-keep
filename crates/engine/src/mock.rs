@@ -218,20 +218,22 @@ fn lookup(conn: &Connection, req: &Request) -> Result<Option<Receipt>> {
 }
 
 impl Transport for MockTarget {
-    fn release(&self, job: &Job) -> Result<()> {
+    fn release(&self, job: &Job) -> Result<Option<()>> {
         let mut db = connection(&self.path, false)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut h = host(&tx)?;
+        if !h.online {
+            return Ok(None);
+        }
         ensure!(
-            h.online
-                && h.snapshot.device == job.device
+            h.snapshot.device == job.device
                 && h.authorization.as_ref().is_none_or(|a| a.job_id == job.id),
             "mock target reservation differs"
         );
         h.authorization = None;
         save_host(&tx, &h)?;
         tx.commit()?;
-        Ok(())
+        Ok(Some(()))
     }
 
     fn authorize(&self, job: &Job, record: PlanRecord, gate: &Attestation) -> Result<()> {

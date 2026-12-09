@@ -457,3 +457,45 @@ fn policy_plan_revocation_and_maintenance_save_gate() {
     assert_eq!(lab.ok(&["verify", &job])["target_result"], "pass");
     assert_eq!(lab.ok(&["show", &job])["state"], "completed");
 }
+
+#[test]
+fn cancellation_while_offline_survives_daemon_restart_without_dispatch() {
+    let lab = Lab::new();
+    lab.confirm("administrator-ready", "1");
+    lab.fault("disconnect");
+    let pending = lab.ok(&["cancel", &lab.job, "--actor", "op"]);
+    assert_eq!(pending["state"], "cancelling");
+    assert_eq!(pending["cancel_requested"], true);
+    lab.refused(&["resume", &lab.job]);
+    lab.ok(&["daemon", "run", "--once"]);
+    assert_eq!(lab.ok(&["status"])["active_jobs"][0], lab.job);
+    lab.fault("reconnect");
+    lab.ok(&["daemon", "run", "--once"]);
+    assert_eq!(lab.ok(&["show", &lab.job])["state"], "cancelled");
+    assert!(lab.logs().iter().all(|e| e["kind"] != "send_intent"));
+    assert_eq!(lab.ok(&["status"])["active_jobs"], serde_json::json!([]));
+}
+
+#[test]
+fn cancellation_after_planned_reboot_does_not_require_reauthorizing_updates() {
+    let lab = Lab::new();
+    lab.confirm("administrator-ready", "1");
+    lab.step("installing");
+    lab.fault("finish");
+    lab.step("reconciling");
+    lab.step("rebooting");
+    lab.fault("boot");
+    lab.step("awaiting_maintenance");
+    assert_eq!(
+        lab.ok(&["cancel", &lab.job, "--actor", "op"])["state"],
+        "cancelled"
+    );
+    lab.ok(&["daemon", "run", "--once"]);
+    assert_eq!(
+        lab.logs()
+            .iter()
+            .filter(|e| e["kind"] == "send_intent")
+            .count(),
+        2
+    );
+}

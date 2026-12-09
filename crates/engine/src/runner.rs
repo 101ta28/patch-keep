@@ -289,13 +289,24 @@ impl LocalRunner {
         let g: Option<String> = tx
             .query_row("SELECT body FROM grant_record", [], |r| r.get(0))
             .optional()?;
+        ensure!(!tx.query_one("SELECT EXISTS(SELECT 1 FROM actions WHERE state IN ('queued','running','restarting','unknown'))",[],|r|r.get::<_,bool>(0))?,"target action unresolved");
+        let closed_plan: Option<String> = tx
+            .query_row(
+                "SELECT plan_id FROM closed_jobs WHERE job_id=?",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        ensure!(
+            closed_plan.as_deref().is_none_or(|p| p == plan),
+            "closed job belongs to another plan"
+        );
         if let Some(g) = g {
             let owner: Grant = serde_json::from_str(&g)?;
             ensure!(
                 owner.job_id == id && owner.record.plan.id == plan,
                 "different active job"
             );
-            ensure!(!tx.query_one("SELECT EXISTS(SELECT 1 FROM actions WHERE state IN ('queued','running','restarting','unknown'))",[],|r|r.get::<_,bool>(0))?,"target action unresolved");
             tx.execute("DELETE FROM grant_record", [])?;
         }
         tx.execute(
@@ -795,6 +806,26 @@ mod tests {
         assert_eq!(runner.enqueue(&f.req).unwrap(), (Receipt::Unknown, false));
     }
     #[test]
+    fn missing_grant_does_not_allow_release_of_an_unresolved_action() {
+        let f = fixture();
+        f.runner.authorize(f.grant).unwrap();
+        f.runner.enqueue(&f.req).unwrap();
+        f.runner
+            .db()
+            .unwrap()
+            .execute("DELETE FROM grant_record", [])
+            .unwrap();
+        assert!(f.runner.release(&f.req.job_id, &f.req.plan_id).is_err());
+        let closed: i64 = f
+            .runner
+            .db()
+            .unwrap()
+            .query_one("SELECT count(*) FROM closed_jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(closed, 0);
+    }
+
+    #[test]
     fn released_grant_cannot_be_replayed_or_steal_another_job() {
         let f = fixture();
         let saved = json!(f.grant);
@@ -804,6 +835,7 @@ mod tests {
         assert!(f.runner.authorize(next).is_err());
         assert!(f.runner.release(&id(), &f.req.plan_id).is_err());
         f.runner.release(&f.req.job_id, &f.req.plan_id).unwrap();
+        assert!(f.runner.release(&f.req.job_id, &id()).is_err());
         f.runner.release(&f.req.job_id, &f.req.plan_id).unwrap();
         assert!(
             f.runner
@@ -857,8 +889,9 @@ mod tests {
                 gate: gate.clone(),
             })
         }
-        fn release(&self, job: &Job) -> Result<()> {
-            self.runner.release(&job.id, &job.plan_id)
+        fn release(&self, job: &Job) -> Result<Option<()>> {
+            self.runner.release(&job.id, &job.plan_id)?;
+            Ok(Some(()))
         }
     }
 

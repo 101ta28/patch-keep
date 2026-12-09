@@ -280,18 +280,15 @@ impl WinRm {
 }
 
 impl Transport for WinRm {
-    fn release(&self, job: &Job) -> Result<()> {
-        ensure!(
-            matches!(
-                self.exchange(Method::Release {
-                    job_id: job.id.clone(),
-                    plan_id: job.plan_id.clone()
-                })?,
-                Some(Reply::Released)
-            ),
-            "could not release target reservation"
-        );
-        Ok(())
+    fn release(&self, job: &Job) -> Result<Option<()>> {
+        match self.exchange(Method::Release {
+            job_id: job.id.clone(),
+            plan_id: job.plan_id.clone(),
+        })? {
+            None => Ok(None),
+            Some(Reply::Released) => Ok(Some(())),
+            _ => bail!("unexpected release response"),
+        }
     }
 
     fn observe(&self, req: Option<&Request>) -> Result<Option<RunnerReport>> {
