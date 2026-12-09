@@ -352,3 +352,108 @@ fn independent_daemon_recovers_after_process_termination() {
         1
     );
 }
+
+#[test]
+fn cancellation_waits_for_a_confirmed_local_result() {
+    let lab = Lab::new();
+    lab.confirm("administrator-ready", "1");
+    lab.step("installing");
+    let pending = lab.ok(&["cancel", &lab.job, "--actor", "operator"]);
+    assert_eq!(pending["cancel_requested"], true);
+    lab.step("installing");
+    lab.fault("finish");
+    lab.step("cancelled");
+    assert_eq!(lab.ok(&["status"])["active_jobs"], serde_json::json!([]));
+}
+
+#[test]
+fn failed_action_can_be_closed_after_inspection_but_a_missing_receipt_cannot() {
+    for (fault, can_close) in [("fail", true), ("forget-receipts", false)] {
+        let lab = Lab::new();
+        lab.confirm("administrator-ready", "1");
+        lab.step("installing");
+        lab.fault(fault);
+        lab.step("needs_attention");
+        let cmd = [
+            "resolve",
+            &lab.job,
+            "--close",
+            "--boot",
+            "1",
+            "--actor",
+            "operator",
+            "--note",
+            "local attempt inspected",
+        ];
+        if can_close {
+            assert_eq!(lab.ok(&cmd)["state"], "cancelled");
+        } else {
+            lab.refused(&cmd);
+        }
+    }
+}
+
+#[test]
+fn policy_plan_revocation_and_maintenance_save_gate() {
+    let lab = Lab::new();
+    lab.ok(&["cancel", &lab.job, "--actor", "operator"]);
+    let path = lab.path.join("policy.toml");
+    let text = include_str!("../policies/single-device.toml")
+        .replace("# start_at =", "start_at =")
+        .replace("# end_at =", "end_at =")
+        .replace("2026-12-09T18:00:00+09:00", "2020-01-01T00:00:00Z")
+        .replace("2026-12-09T20:00:00+09:00", "2099-01-01T00:00:00Z")
+        .replace(
+            "allow_maintenance_mode_updates = false",
+            "allow_maintenance_mode_updates = true",
+        );
+    std::fs::write(&path, text).unwrap();
+    let plan = lab.ok(&["plan", "create", "--policy", path.to_str().unwrap()]);
+    let plan_id = plan["plan"]["id"].as_str().unwrap();
+    let digest = plan["digest"].as_str().unwrap();
+    let approve = [
+        "plan", "approve", plan_id, "--digest", digest, "--actor", "operator",
+    ];
+    lab.ok(&approve);
+    lab.ok(&["plan", "revoke", plan_id, "--actor", "operator"]);
+    lab.refused(&["run", plan_id]);
+    lab.ok(&approve);
+    let job = lab.ok(&["run", plan_id])["id"].as_str().unwrap().to_owned();
+    let confirm = |gate: &str| {
+        lab.call(&[
+            "confirm",
+            &job,
+            gate,
+            "--boot",
+            "1",
+            "--actor",
+            "op",
+            "--note",
+            "operator observation",
+        ])
+        .status
+        .success()
+    };
+    assert!(confirm("maintenance-ready"));
+    assert_eq!(
+        lab.ok(&["step", &job])["state"],
+        "awaiting_protection_restore"
+    );
+    assert!(!confirm("commit-and-restore"));
+    assert!(confirm("saved-and-restore"));
+    lab.fault("boot");
+    lab.ok(&[
+        "confirm",
+        &job,
+        "protection-restored",
+        "--boot",
+        "2",
+        "--actor",
+        "op",
+        "--note",
+        "display checked",
+    ]);
+    assert_eq!(lab.ok(&["step", &job])["state"], "completed");
+    assert_eq!(lab.ok(&["verify", &job])["target_result"], "pass");
+    assert_eq!(lab.ok(&["show", &job])["state"], "completed");
+}

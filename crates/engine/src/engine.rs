@@ -1,6 +1,7 @@
+use crate::windows::{self, Endpoint, WinRm};
 use crate::{domain::*, mock::MockTarget, store};
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
@@ -13,11 +14,16 @@ const ATTESTATION_SECONDS: i64 = 1800;
 /// One short management command at a time, including the gap between intent commit and send.
 pub struct Engine {
     manager: Connection,
-    target: MockTarget,
+    target: Box<dyn Transport>,
     _lock: File,
 }
 
 impl Engine {
+    #[cfg(test)]
+    pub(crate) fn use_test_transport(&mut self, target: Box<dyn Transport>) {
+        self.target = target;
+    }
+
     pub fn init(dir: &Path) -> Result<String> {
         fs::create_dir(dir).context("init requires a new lab directory with an existing parent")?;
         let lock = File::create_new(dir.join("manager.lock"))?;
@@ -36,18 +42,84 @@ impl Engine {
             .open(dir.join("manager.lock"))
             .context("open the directory created by init")?;
         lock.lock()?;
+        let manager = store::connection(&dir.join("manager.sqlite3"), false)?;
+        ensure!(
+            !manager.table_exists(None, "endpoint")?,
+            "managed store requires --state"
+        );
         Ok(Self {
-            manager: store::connection(&dir.join("manager.sqlite3"), false)?,
-            target: MockTarget::at(dir),
+            manager,
+            target: Box::new(MockTarget::at(dir)),
             _lock: lock,
         })
     }
 
+    pub fn init_managed(dir: &Path) -> Result<String> {
+        windows::init_manager(dir)
+    }
+
+    fn managed_db(dir: &Path) -> Result<(File, Connection)> {
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .open(dir.join("manager.lock"))?;
+        lock.lock()?;
+        let db = store::connection(&dir.join("manager.sqlite3"), false)?;
+        ensure!(
+            db.table_exists(None, "endpoint")?,
+            "not a managed state directory"
+        );
+        Ok((lock, db))
+    }
+    pub fn register(dir: &Path, endpoint: &Endpoint) -> Result<String> {
+        endpoint.validate()?;
+        let (_lock, db) = Self::managed_db(dir)?;
+        db.execute(
+            "INSERT INTO endpoint VALUES(1,?)",
+            [serde_json::to_string(endpoint)?],
+        )
+        .context("device already registered in this state directory")?;
+        Ok(db.query_one("SELECT device FROM registration", [], |r| r.get(0))?)
+    }
+    pub fn devices(dir: &Path) -> Result<Vec<Value>> {
+        let (_lock, db) = Self::managed_db(dir)?;
+        let row: Option<(String, String)> = db
+            .query_row("SELECT device,body FROM registration,endpoint", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        row.into_iter()
+            .map(|(id, body)| {
+                Ok(json!({"device":id,"endpoint":serde_json::from_str::<Endpoint>(&body)?}))
+            })
+            .collect()
+    }
+    pub fn open_managed(dir: &Path) -> Result<Self> {
+        let (lock, manager) = Self::managed_db(dir)?;
+        let (device, body): (String, String) = manager
+            .query_one("SELECT device,body FROM registration,endpoint", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .context("register one Windows endpoint first")?;
+        let endpoint: Endpoint = serde_json::from_str(&body)?;
+        endpoint.validate()?;
+        Ok(Self {
+            manager,
+            target: Box::new(WinRm { device, endpoint }),
+            _lock: lock,
+        })
+    }
+    pub fn validate_directory(dir: &Path) -> Result<()> {
+        windows::validate_directory(dir, false)
+    }
+    pub fn operator_sid() -> Result<String> {
+        windows::operator_sid()
+    }
     pub fn inventory(&self) -> Result<Snapshot> {
         let obs = self
             .target
             .observe(None)?
-            .context("mock connection offline")?
+            .context("registered device offline")?
             .snapshot;
         let device: String =
             self.manager
@@ -66,15 +138,72 @@ impl Engine {
             "choose a mock window of 1..1440 minutes"
         );
         let obs = self.inventory()?;
+        ensure!(
+            obs.windows.is_none(),
+            "Windows plans require an explicit policy"
+        );
         let start = now()?;
         let plan = Plan {
             id: id(),
             device: obs.device.clone(),
             targets: crate::provider::catalog(),
             max_reboots: 1,
+            policy: None,
+            scan_evidence: None,
+            previous_job: None,
             window_start: start,
             window_end: start + i64::from(window_minutes) * 60,
         };
+        self.persist_plan(plan, obs)
+    }
+
+    pub fn plan_from_policy(&self, policy: crate::Policy) -> Result<PlanRecord> {
+        self.plan_after(policy, None)
+    }
+
+    pub fn plan_after(
+        &self,
+        policy: crate::Policy,
+        previous_job: Option<String>,
+    ) -> Result<PlanRecord> {
+        policy.validate()?;
+        let (window_start, window_end) = policy.window()?;
+        ensure!(now()? < window_end, "maintenance window expired");
+        let obs = self.inventory()?;
+        if let Some(previous) = &previous_job {
+            let prior = self.job(previous)?;
+            ensure!(
+                prior.device == obs.device && prior.finished(),
+                "resolve the preceding job before replanning"
+            );
+        }
+        if let Some(w) = &obs.windows {
+            ensure!(
+                !policy.windows_update.enabled || w.evidence["wua_source"].as_str().is_some(),
+                "WUA source was not surveyed"
+            );
+            ensure!(
+                policy.windows_update.enabled || !policy.applications.packages.is_empty(),
+                "enable at least one provider before planning"
+            );
+        }
+        let scan = crate::provider::scan(obs.clone())?;
+        let targets = policy.resolve(&obs, &scan.candidates)?;
+        let plan = Plan {
+            id: id(),
+            device: obs.device.clone(),
+            targets,
+            window_start,
+            window_end,
+            max_reboots: policy.execution.max_reboots_per_job,
+            policy: Some(policy),
+            previous_job,
+            scan_evidence: obs.windows.as_ref().map(|w| w.evidence.clone()),
+        };
+        self.persist_plan(plan, obs)
+    }
+
+    fn persist_plan(&self, plan: Plan, obs: Snapshot) -> Result<PlanRecord> {
         let hash = digest(&plan)?;
         let tx = self.manager.unchecked_transaction()?;
         tx.execute(
@@ -124,13 +253,73 @@ impl Engine {
         Ok(())
     }
 
-    pub fn run(&self, plan_id: &str) -> Result<Job> {
+    pub fn revoke(&self, id: &str, actor: &str) -> Result<()> {
+        check_actor(actor)?;
         let tx = self.manager.unchecked_transaction()?;
-        let record = store::plan(&tx, plan_id)?;
+        let used: bool = tx.query_one(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE plan_id=?)",
+            [id],
+            |r| r.get(0),
+        )?;
+        ensure!(!used, "use pause or cancel for a plan with an existing job");
+        ensure!(tx.execute("UPDATE plans SET approved_by=NULL, approved_digest=NULL WHERE id=? AND approved_by IS NOT NULL",[id])?==1,
+            "no current approval");
+        store::event(&tx, id, None, "approval_revoked", json!({"actor":actor}))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn verify(&self, id: &str) -> Result<Value> {
+        let job = self.job(id)?;
+        let plan = self.plan(&job.plan_id)?;
+        let obs = self.inventory()?;
+        let t = now()?;
+        let protection_current = job
+            .protection
+            .as_ref()
+            .is_some_and(|g| g.current(obs.boot, t));
+        let verdict = verification_result(&plan.plan, &job, &obs);
+        let result = json!({"target_result":verdict,"protection_attestation_current":protection_current,"observed":obs,"expected":plan.plan.targets});
+        store::event(
+            &self.manager,
+            &job.plan_id,
+            Some(id),
+            "reverified",
+            result.clone(),
+        )?;
+        Ok(result)
+    }
+
+    pub fn run(&self, plan_id: &str) -> Result<Job> {
+        self.run_as(plan_id, "mock")
+    }
+    pub fn run_as(&self, plan_id: &str, actor: &str) -> Result<Job> {
+        check_actor(actor)?;
+        let record = self.plan(plan_id)?;
         ensure!(
             record.approved_by.is_some() && now()? < record.plan.window_end,
             "plan needs a current approval"
         );
+        let preflight = if record.plan.scan_evidence.is_some() {
+            let obs = self.inventory()?;
+            ensure!(
+                obs.healthy == Some(true)
+                    && obs.pending_reboot == Some(false)
+                    && obs.interactive_users == Some(false)
+                    && obs.installed.is_some()
+                    && sources_match(&record.plan, &obs)
+                    && obs
+                        .windows
+                        .as_ref()
+                        .zip(record.plan.policy.as_ref())
+                        .is_some_and(|(w, p)| w.free_bytes >= p.execution.minimum_free_bytes),
+                "preflight refused: inspect inventory, sessions, free space, sources and pending reboot"
+            );
+            Some(obs)
+        } else {
+            None
+        };
+        let tx = self.manager.unchecked_transaction()?;
         let job = Job {
             id: id(),
             device: record.plan.device,
@@ -141,7 +330,13 @@ impl Engine {
             intent: None,
             reconciled: vec![],
             verified_boot: None,
+            verified_build: None,
+            reboot_required_boot: None,
+            last_observed_at: preflight.as_ref().map(|_| now()).transpose()?,
             reboots: 0,
+            install_rounds: 0,
+            cancel_requested: false,
+            suspended_state: None,
             paused: false,
             offline_since: None,
             reboot_deadline: None,
@@ -156,7 +351,7 @@ impl Engine {
             plan_id,
             Some(&job.id),
             "reserved",
-            json!({"device":job.device,"state":job.state}),
+            json!({"device":job.device,"state":job.state,"actor":actor,"preflight":preflight}),
         )?;
         tx.commit()?;
         Ok(job)
@@ -167,12 +362,7 @@ impl Engine {
     }
 
     pub fn active_jobs(&self) -> Result<Vec<String>> {
-        let mut stmt = self
-            .manager
-            .prepare("SELECT id FROM jobs WHERE active=1 ORDER BY rowid")?;
-        Ok(stmt
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
+        store::active_jobs(&self.manager)
     }
 
     pub fn logs(&self, id: &str) -> Result<Vec<Value>> {
@@ -180,6 +370,9 @@ impl Engine {
     }
 
     fn save(&self, job: &Job, kind: &str, evidence: Value) -> Result<()> {
+        if job.state == State::Cancelled && kind != "cancelled_before_maintenance" {
+            self.target.release(job)?;
+        }
         let tx = self.manager.unchecked_transaction()?;
         store::save(&tx, job, kind, evidence)?;
         tx.commit()?;
@@ -187,6 +380,7 @@ impl Engine {
     }
 
     fn attention(&self, job: &mut Job, reason: &str, detail: Value) -> Result<()> {
+        job.suspended_state = Some(job.state);
         job.state = State::NeedsAttention;
         self.save(
             job,
@@ -224,16 +418,36 @@ impl Engine {
             actor: actor.to_owned(),
             observed_at: t,
             valid_until: t + ATTESTATION_SECONDS,
+            maintenance_mode: matches!(gate, Gate::MaintenanceModeReady),
         };
         let (kind, mode) = match (gate, job.state) {
-            (Gate::MaintenanceReady, State::AwaitingMaintenance) => {
-                self.target
-                    .authorize(&job, self.plan(&job.plan_id)?, &attestation)?;
+            (Gate::MaintenanceReady | Gate::MaintenanceModeReady, State::AwaitingMaintenance) => {
+                let record = self.plan(&job.plan_id)?;
+                ensure!(
+                    !attestation.maintenance_mode
+                        || record
+                            .plan
+                            .policy
+                            .as_ref()
+                            .is_some_and(|p| p.recovery.allow_maintenance_mode_updates),
+                    "maintenance mode not permitted by approved policy"
+                );
+                let mode = if attestation.maintenance_mode {
+                    "maintenance"
+                } else {
+                    "administrator"
+                };
+                self.target.authorize(&job, record, &attestation)?;
                 job.maintenance = Some(attestation);
                 job.state = State::Reconciling;
-                ("maintenance_ready", "administrator")
+                ("maintenance_ready", mode)
             }
-            (Gate::CommitAndRestore, State::AwaitingProtectionRestore) => {
+            (Gate::CommitAndRestore | Gate::SavedAndRestore, State::AwaitingProtectionRestore) => {
+                ensure!(
+                    !job.maintenance.as_ref().is_some_and(|g| g.maintenance_mode)
+                        || matches!(gate, Gate::SavedAndRestore),
+                    "maintenance mode requires explicit save confirmation"
+                );
                 let plan = self.plan(&job.plan_id)?;
                 ensure!(
                     job.maintenance
@@ -244,24 +458,26 @@ impl Engine {
                     "confirm mode, users and window before restoration"
                 );
                 ensure!(
-                    job.verified_boot == Some(obs.boot)
-                        && obs.installed.as_ref().is_some_and(|s| plan
-                            .plan
-                            .targets
-                            .iter()
-                            .all(|t| s.contains(t)))
-                        && obs.pending_reboot == Some(false)
-                        && obs.healthy == Some(true),
+                    verification_result(&plan.plan, &job, &obs) == "pass"
+                        && job.verified_boot == Some(obs.boot),
                     "post-update evidence changed; inspect before starting protection restore"
                 );
+                self.target.release(&job)?;
                 job.maintenance = None;
                 job.state = State::AwaitingRestoredBoot;
-                ("commit_and_restore", "procedure_attested")
+                (
+                    "commit_and_restore",
+                    if matches!(gate, Gate::SavedAndRestore) {
+                        "saved_and_restore"
+                    } else {
+                        "procedure_attested"
+                    },
+                )
             }
             (Gate::ProtectionRestored, State::AwaitingRestoredBoot) => {
                 ensure!(
                     job.verified_boot.is_some_and(|b| b < obs.boot),
-                    "a new mock boot after verification is required"
+                    "a new boot after verification is required"
                 );
                 job.protection = Some(attestation);
                 job.state = State::PersistenceCheck;
@@ -279,11 +495,16 @@ impl Engine {
     }
 
     pub fn pause(&self, id: &str, paused: bool) -> Result<Job> {
+        self.pause_as(id, paused, "mock")
+    }
+    pub fn pause_as(&self, id: &str, paused: bool, actor: &str) -> Result<Job> {
+        check_actor(actor)?;
         let mut job = self.job(id)?;
         ensure!(
             !job.finished() && job.state != State::NeedsAttention,
             "job is closed or needs investigation"
         );
+        ensure!(!job.cancel_requested, "cancellation already requested");
         job.paused = paused;
         self.save(
             &job,
@@ -292,8 +513,72 @@ impl Engine {
             } else {
                 "resume_requested"
             },
-            json!({}),
+            json!({"actor":actor}),
         )?;
+        Ok(job)
+    }
+
+    /// Reopen an investigation only from a fresh observation of this job and device.
+    pub fn resolve(
+        &self,
+        id: &str,
+        close: bool,
+        boot: u64,
+        actor: &str,
+        note: &str,
+    ) -> Result<Job> {
+        check_actor(actor)?;
+        ensure!(
+            !note.trim().is_empty() && note.len() <= 512 && !note.chars().any(char::is_control),
+            "supply a short investigation result"
+        );
+        let mut job = self.job(id)?;
+        ensure!(
+            matches!(job.state, State::NeedsAttention | State::AwaitingReplan),
+            "job does not require exception resolution"
+        );
+        let report = self
+            .target
+            .observe(job.intent.as_ref())?
+            .context("reconnect and identify the device first")?;
+        ensure!(
+            report.snapshot.device == job.device && report.snapshot.boot == boot,
+            "device or boot changed"
+        );
+        if let Some(request) = &job.intent {
+            if close {
+                ensure!(
+                    report.receipt == Some(Receipt::Failed),
+                    "only a confirmed failed action can be closed here"
+                );
+                job.state = State::Cancelled;
+            } else {
+                ensure!(
+                    matches!(report.receipt, Some(Receipt::Running | Receipt::Succeeded)),
+                    "execution is unresolved; preserve reservation and inspect the runner"
+                );
+                job.state = match request.operation {
+                    Operation::Install { .. } => State::Installing,
+                    Operation::Reboot => State::Rebooting,
+                };
+            }
+        } else if close {
+            job.state = State::Cancelled;
+        } else if job.state == State::AwaitingReplan {
+            bail!("changed catalog requires a new plan and approval");
+        } else {
+            job.state = match job.suspended_state {
+                Some(State::PersistenceCheck | State::AwaitingRestoredBoot) => {
+                    State::AwaitingRestoredBoot
+                }
+                _ => State::AwaitingMaintenance,
+            };
+        }
+        job.suspended_state = None;
+        job.protection = None;
+        job.maintenance = None;
+        self.save(&job,"exception_resolution",json!({"actor":actor,"reason":note,"close":close,
+            "observed":report.snapshot,"receipt":report.receipt,"intent":job.intent,"remaining_targets":self.plan(&job.plan_id)?.plan.targets}))?;
         Ok(job)
     }
 
@@ -305,6 +590,30 @@ impl Engine {
             [id],
             |r| r.get(0),
         )?;
+        if job.intent.is_some() && matches!(job.state, State::Installing | State::Rebooting) {
+            job.cancel_requested = true;
+            job.paused = true;
+            self.save(
+                &job,
+                "cancel_requested",
+                json!({"actor":actor,"in_flight":job.intent}),
+            )?;
+            return Ok(job);
+        }
+        if started
+            && job.state != State::AwaitingMaintenance
+            && !job.finished()
+            && job.intent.is_none()
+            && job.state != State::NeedsAttention
+        {
+            job.state = State::Cancelled;
+            self.save(
+                &job,
+                "cancelled_at_checkpoint",
+                json!({"actor":actor,"protection":"inspect_device","resolved":job.reconciled}),
+            )?;
+            return Ok(job);
+        }
         ensure!(
             job.state == State::AwaitingMaintenance && !started,
             "cancel is available before maintenance starts; pause and inspect active work"
@@ -321,7 +630,7 @@ impl Engine {
     /// Advance one durable checkpoint. Reopening the manager never resends a saved intent.
     pub fn step(&self, id: &str) -> Result<Job> {
         let mut job = self.job(id)?;
-        if job.finished() || job.state == State::NeedsAttention {
+        if job.finished() || matches!(job.state, State::NeedsAttention | State::AwaitingReplan) {
             return Ok(job);
         }
         let record = self.plan(&job.plan_id)?;
@@ -350,7 +659,11 @@ impl Engine {
             }
             Ok(None) => {
                 if let Some(start) = job.offline_since {
-                    if time >= job.reboot_deadline.unwrap_or(start + RECONNECT_SECONDS) {
+                    if time
+                        >= job
+                            .reboot_deadline
+                            .unwrap_or(start + reconnect_seconds(&record.plan))
+                    {
                         self.attention(
                             &mut job,
                             "reconnect deadline exceeded",
@@ -359,12 +672,24 @@ impl Engine {
                     }
                 } else {
                     job.offline_since = Some(time);
-                    self.save(&job, "offline", json!({"deadline":time+RECONNECT_SECONDS}))?;
+                    self.save(
+                        &job,
+                        "offline",
+                        json!({"deadline":time+reconnect_seconds(&record.plan)}),
+                    )?;
                 }
                 return Ok(job);
             }
         };
+        let time = now()?;
         let obs = report.snapshot;
+        let previous_observation = job.last_observed_at;
+        job.last_observed_at = Some(time);
+        if report.receipt == Some(Receipt::Running)
+            && previous_observation.is_none_or(|t| time.saturating_sub(t) >= 30)
+        {
+            self.save(&job,"runner_progress",json!({"action":job.intent.as_ref().map(|r|&r.action_id),"progress":"indeterminate","boot":obs.boot}))?;
+        }
         if job.offline_since.take().is_some() {
             self.save(&job, "reconnected", json!({"boot":obs.boot}))?;
         }
@@ -390,6 +715,11 @@ impl Engine {
                     job.state = State::AwaitingMaintenance;
                     self.save(&job, "maintenance_confirmation_required", json!(obs))?;
                 }
+                State::AwaitingRestoredBoot => self.save(
+                    &job,
+                    "awaiting_protection_confirmation",
+                    json!({"boot":obs.boot}),
+                )?,
                 State::PersistenceCheck => self.verify_restored(&mut job, &record, &obs, time)?,
                 _ => {}
             }
@@ -418,7 +748,8 @@ impl Engine {
         };
         if obs.healthy != Some(true)
             || obs.pending_reboot.is_none()
-            || !job.reconciled.iter().all(|t| installed.contains(t))
+            || (obs.pending_reboot == Some(false)
+                && !job.reconciled.iter().all(|t| installed.contains(t)))
         {
             return self.attention(
                 job,
@@ -426,12 +757,35 @@ impl Engine {
                 json!(obs),
             );
         }
+        if let Some(policy) = &record.plan.policy
+            && let Some(w) = &obs.windows
+        {
+            if !sources_match(&record.plan, obs) {
+                return self.attention(job, "provider identity changed", json!(obs));
+            }
+            if w.free_bytes < policy.execution.minimum_free_bytes {
+                return self.attention(job, "insufficient free space", json!(w.free_bytes));
+            }
+            if policy
+                .offered(&w.candidates)
+                .iter()
+                .any(|t| !record.plan.targets.contains(t))
+                || record.plan.targets.iter().any(|t| {
+                    !installed.contains(t)
+                        && !w.candidates.contains(t)
+                        && !(obs.pending_reboot == Some(true) && job.reconciled.contains(t))
+                })
+            {
+                job.state = State::AwaitingReplan;
+                return self.save(
+                    job,
+                    "catalog_changed",
+                    json!({"expected":record.plan.targets,"observed":obs}),
+                );
+            }
+        }
         let operation = if obs.pending_reboot == Some(true) {
-            if job.reboots >= record.plan.max_reboots
-                || !job
-                    .reconciled
-                    .iter()
-                    .any(|t| matches!(t, Target::MockWua { .. }))
+            if job.reboots >= record.plan.max_reboots || job.reboot_required_boot != Some(obs.boot)
             {
                 return self.attention(
                     job,
@@ -446,6 +800,7 @@ impl Engine {
             }
         } else {
             job.verified_boot = Some(obs.boot);
+            job.verified_build = obs.windows.as_ref().map(|w| (w.build, w.ubr));
             job.state = State::AwaitingProtectionRestore;
             return self.save(
                 job,
@@ -474,10 +829,21 @@ impl Engine {
             );
         }
         job.state = match request.operation {
-            Operation::Install { .. } => State::Installing,
+            Operation::Install { .. } => {
+                if record
+                    .plan
+                    .policy
+                    .as_ref()
+                    .is_some_and(|p| job.install_rounds >= p.execution.max_update_rounds)
+                {
+                    return self.attention(job, "update round limit reached", json!(obs));
+                }
+                job.install_rounds += 1;
+                State::Installing
+            }
             Operation::Reboot => {
                 job.reboots += 1;
-                job.reboot_deadline = Some(time + RECONNECT_SECONDS);
+                job.reboot_deadline = Some(time + reconnect_seconds(&record.plan));
                 State::Rebooting
             }
         };
@@ -529,16 +895,24 @@ impl Engine {
         }
         match &request.operation {
             Operation::Install { target } => {
-                if !obs
-                    .installed
-                    .as_ref()
-                    .is_some_and(|items| items.contains(target))
+                if obs.pending_reboot != Some(true)
+                    && !obs
+                        .installed
+                        .as_ref()
+                        .is_some_and(|items| items.contains(target))
                 {
                     return self.attention(
                         job,
                         "receipt succeeded but target unverified",
                         json!(obs),
                     );
+                }
+                let attributable = obs
+                    .windows
+                    .as_ref()
+                    .is_none_or(|w| w.evidence["action_result"]["reboot_required"] == true);
+                if obs.pending_reboot == Some(true) && attributable && obs.boot == request.boot {
+                    job.reboot_required_boot = Some(obs.boot);
                 }
                 job.reconciled.push(target.clone());
             }
@@ -549,7 +923,9 @@ impl Engine {
                     json!(obs),
                 );
             }
-            Operation::Reboot => {}
+            Operation::Reboot => {
+                job.reboot_required_boot = None;
+            }
         }
         job.intent = None;
         job.reboot_deadline = None;
@@ -561,6 +937,9 @@ impl Engine {
         {
             job.maintenance = None;
             job.state = State::AwaitingMaintenance;
+        }
+        if job.cancel_requested {
+            job.state = State::Cancelled;
         }
         self.save(
             job,
@@ -585,15 +964,10 @@ impl Engine {
             job.state = State::AwaitingRestoredBoot;
             return self.save(job, "protection_confirmation_required", json!(obs));
         }
-        let result = match (&obs.installed, obs.healthy, obs.pending_reboot) {
-            (Some(items), Some(true), Some(false))
-                if record.plan.targets.iter().all(|t| items.contains(t)) =>
-            {
-                "pass"
-            }
-            (None, _, _) | (_, None, _) | (_, _, None) => "inconclusive",
-            _ => "fail",
-        };
+        let result = verification_result(&record.plan, job, obs);
+        if result != "pass" {
+            job.suspended_state = Some(State::PersistenceCheck);
+        }
         job.state = if result == "pass" {
             State::Completed
         } else {
@@ -603,7 +977,75 @@ impl Engine {
             job,
             "persistence_verification",
             json!({"result":result,"expected":record.plan.targets,"observed":obs,
-            "mode_evidence":"operator_attested","target_evidence":"mock_inventory"}),
+            "verified_build":job.verified_build,"mode_evidence":"operator_attested","target_evidence":if obs.windows.is_some() {"windows_inventory"} else {"mock_inventory"}}),
         )
+    }
+}
+
+fn reconnect_seconds(plan: &Plan) -> i64 {
+    plan.policy.as_ref().map_or(RECONNECT_SECONDS, |p| {
+        i64::from(p.execution.reconnect_timeout_seconds)
+    })
+}
+
+pub(crate) fn sources_match(plan: &Plan, obs: &Snapshot) -> bool {
+    let Some(expected) = &plan.scan_evidence else {
+        return obs.windows.is_none();
+    };
+    let Some(w) = &obs.windows else { return false };
+    let Some(policy) = &plan.policy else {
+        return false;
+    };
+    if policy.windows_update.enabled
+        && (expected["wua_source"].as_str().is_none()
+            || expected["wua_source"] != w.evidence["wua_source"]
+            || expected["wua_policy"] != w.evidence["wua_policy"])
+    {
+        return false;
+    }
+    if !policy.applications.packages.is_empty()
+        && (expected["winget_module_version"].as_str().is_none()
+            || expected["winget_module_version"] != w.evidence["winget_module_version"])
+    {
+        return false;
+    }
+    policy.applications.packages.iter().all(|app| {
+        let find = |e: &Value| {
+            e["apps"]
+                .as_array()?
+                .iter()
+                .find(|v| v["id"] == app.id)
+                .cloned()
+        };
+        match (find(expected), find(&w.evidence)) {
+            (Some(before), Some(after)) => ["source_url", "registry_key"]
+                .iter()
+                .all(|k| before[k].as_str().is_some() && before[k] == after[k]),
+            _ => false,
+        }
+    })
+}
+
+fn verification_result(plan: &Plan, job: &Job, obs: &Snapshot) -> &'static str {
+    let (Some(items), Some(healthy), Some(pending)) =
+        (&obs.installed, obs.healthy, obs.pending_reboot)
+    else {
+        return "inconclusive";
+    };
+    if !sources_match(plan, obs) {
+        return "inconclusive";
+    }
+    if let Some(w) = &obs.windows {
+        let Some((build, ubr)) = job.verified_build else {
+            return "inconclusive";
+        };
+        if w.build != build || w.ubr < ubr {
+            return "fail";
+        }
+    }
+    if healthy && !pending && plan.targets.iter().all(|t| items.contains(t)) {
+        "pass"
+    } else {
+        "fail"
     }
 }

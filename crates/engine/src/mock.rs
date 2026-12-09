@@ -108,6 +108,7 @@ impl MockTarget {
                 interactive_users: Some(false),
                 pending_reboot: Some(false),
                 healthy: Some(true),
+                windows: None,
             },
             online: true,
             lose_reply: false,
@@ -117,36 +118,6 @@ impl MockTarget {
             "INSERT INTO host VALUES(1,?)",
             [serde_json::to_string(&initial)?],
         )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub(crate) fn authorize(
-        &self,
-        job: &Job,
-        record: PlanRecord,
-        gate: &Attestation,
-    ) -> Result<()> {
-        ensure!(
-            record.approved_by.is_some()
-                && record.plan.id == job.plan_id
-                && record.plan.device == job.device,
-            "missing approved mock plan"
-        );
-        let mut conn = connection(&self.path, false)?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut h = host(&tx)?;
-        ensure!(
-            h.online && h.snapshot.device == job.device && h.snapshot.boot == gate.boot,
-            "target changed"
-        );
-        h.authorization = Some(Authorization {
-            job_id: job.id.clone(),
-            plan: record.plan,
-            digest: record.digest,
-            gate: gate.clone(),
-        });
-        save_host(&tx, &h)?;
         tx.commit()?;
         Ok(())
     }
@@ -247,6 +218,47 @@ fn lookup(conn: &Connection, req: &Request) -> Result<Option<Receipt>> {
 }
 
 impl Transport for MockTarget {
+    fn release(&self, job: &Job) -> Result<()> {
+        let mut db = connection(&self.path, false)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut h = host(&tx)?;
+        ensure!(
+            h.online
+                && h.snapshot.device == job.device
+                && h.authorization.as_ref().is_none_or(|a| a.job_id == job.id),
+            "mock target reservation differs"
+        );
+        h.authorization = None;
+        save_host(&tx, &h)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn authorize(&self, job: &Job, record: PlanRecord, gate: &Attestation) -> Result<()> {
+        ensure!(
+            record.approved_by.is_some()
+                && record.plan.id == job.plan_id
+                && record.plan.device == job.device,
+            "missing approved mock plan"
+        );
+        let mut conn = connection(&self.path, false)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut h = host(&tx)?;
+        ensure!(
+            h.online && h.snapshot.device == job.device && h.snapshot.boot == gate.boot,
+            "target changed"
+        );
+        h.authorization = Some(Authorization {
+            job_id: job.id.clone(),
+            plan: record.plan,
+            digest: record.digest,
+            gate: gate.clone(),
+        });
+        save_host(&tx, &h)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     fn observe(&self, request: Option<&Request>) -> Result<Option<RunnerReport>> {
         let mut conn = connection(&self.path, false)?;
         // Receipt and inventory must describe the same instant, even if mock finish races this read.

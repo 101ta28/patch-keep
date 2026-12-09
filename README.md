@@ -1,6 +1,8 @@
 # PatchKeep
 
-PatchKeep は XCoveryTB で保護された Windows 11 端末の更新を管理するためのエンジンと CLI です。現在は、模擬端末 1 台で計画の承認、更新、再起動、手動での保護復帰、復帰後の再検証まで試せます。Windows Update、実際のアプリ更新や再起動を実行するバックエンドは実機検証待ちです。[Phase 0 の検証表](docs/phase-0-validation.md)
+PatchKeep は XCoveryTB で保護された Windows 11 端末の更新を管理するエンジンと CLI です。Windows 検証用の `--state` では、1 台の端末の登録、調査、計画・承認、WUA／WinGet 更新、再起動後の照合、手動での保護復帰と永続性確認を扱います。対象 PC の変更は初期設定で無効です。XCoveryTB を含む実機受入は別 PC で実施予定です。[別 PC への導入と CLI の手順](docs/phase-1-deployment.md)・[Phase 1 の試験結果](docs/phase-1-acceptance.md)・[Phase 0 の検証表](docs/phase-0-validation.md)
+
+実機に接続せず復旧動作を試すには、下記の `--lab` を使用します。
 
 ## ビルドと検証
 
@@ -13,7 +15,9 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-## CLI で復旧を試す
+Windows x64 の検証用 ZIP は、Windows x64 の開発環境で `cargo build --workspace --release --locked` の後、`python scripts/phase1/package.py` で作成できます。対象 PC 側では x64 の MSVC ランタイム（VCRUNTIME140.dll）を利用します。
+
+## Mock CLI で復旧を試す
 
 以下はリポジトリ直下で実行する PowerShell の例です。検証ごとに新しいディレクトリを使用します。管理 DB と模擬 Runner の DB はこの中に作成されます。CLI の標準出力は JSON です。終了コード 0 はコマンドの処理成功を表します。Job の判定は `state`、検証結果は `logs` で確認します。
 
@@ -64,7 +68,7 @@ pk logs $j
 
 - 管理プロセスを継続して動かす場合は別の端末で `patchkeep --lab <同じディレクトリ> daemon run` を起動します。1 秒間隔で未完了 Job を照合します。この場合、上の例の `step` と `daemon run --once` は管理プロセスが担当します。`mock finish` と `mock boot` は模擬端末側の操作です。
 - 管理プロセスが終了したら同じディレクトリで再起動します。`status` で予約中の Job、`show <job>` でチェックポイント、`logs <job>` で送信意図・受付・手動確認・検証値を確認できます。
-- `pause <job>` は次の新規操作を保留します。開始済みの処理は結果を回収し、`resume <job>` 後に次の照合へ進みます。`cancel <job> --actor <操作者>` は最初のメンテナンス確認前の予約を取り消します。
-- 結果不明や永続性検証失敗時は端末の予約を保持します。`needs_attention` の調査には既存の DB とログを残してください。手動調査後の再計画・予約解除は後続実装です。別の模擬試験は新しいディレクトリで開始できます。
+- `pause <job>` は次の新規操作を保留します。開始済みの処理は結果を回収し、`resume <job>` 後に次の照合へ進みます。`cancel <job> --actor <操作者>` は実行中の Action を照合し、安全な停止点で Job を取り消します。
+- 結果不明や永続性検証失敗時は端末の予約を保持します。`needs_attention` の調査には既存の DB とログを残してください。手動調査後は `resolve` で受付・実状態と調査結果を記録できます。別の模擬試験は新しいディレクトリで開始できます。
 
-設計判断と実機統合へ進む条件は [ADR 0001](docs/adr/0001-phase-0.md) と [ADR 0002](docs/adr/0002-durable-mock.md) に記録しています。
+設計判断と実機統合へ進む条件は [ADR 0001](docs/adr/0001-phase-0.md) 、[ADR 0002](docs/adr/0002-durable-mock.md)、[ADR 0003](docs/adr/0003-single-device-windows.md) に記録しています。

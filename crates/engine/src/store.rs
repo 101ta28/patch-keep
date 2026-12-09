@@ -97,10 +97,11 @@ pub(crate) fn save(conn: &Connection, job: &Job, kind: &str, detail: Value) -> R
     )
 }
 
-pub(crate) fn logs(conn: &Connection, job: &Job) -> Result<Vec<Value>> {
-    let mut stmt =
-        conn.prepare("SELECT seq,utc,kind,detail FROM events WHERE plan_id=? ORDER BY seq")?;
-    let mut rows = stmt.query([&job.plan_id])?;
+fn logs_page(conn: &Connection, job: &Job, after: u64, limit: i64) -> Result<Vec<Value>> {
+    let mut stmt = conn.prepare(
+        "SELECT seq,utc,kind,detail FROM events WHERE plan_id=? AND seq>? ORDER BY seq LIMIT ?",
+    )?;
+    let mut rows = stmt.query(params![job.plan_id, i64::try_from(after)?, limit])?;
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
         let detail: String = row.get(3)?;
@@ -110,4 +111,49 @@ pub(crate) fn logs(conn: &Connection, job: &Job) -> Result<Vec<Value>> {
         );
     }
     Ok(result)
+}
+
+pub(crate) fn logs(conn: &Connection, job: &Job) -> Result<Vec<Value>> {
+    logs_page(conn, job, 0, -1)
+}
+
+pub(crate) fn active_jobs(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT id FROM jobs WHERE active=1 ORDER BY rowid")?;
+    Ok(stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// A local status query never takes the manager's dispatch lock or opens a transport.
+pub struct History(Connection);
+impl History {
+    pub fn open_managed(dir: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            dir.join("manager.sqlite3"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        conn.busy_timeout(Duration::from_secs(3))?;
+        let version: u32 = conn.query_one("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(
+            version == 1 && conn.table_exists(None, "endpoint")?,
+            "invalid managed database"
+        );
+        Ok(Self(conn))
+    }
+    pub fn active_jobs(&self) -> Result<Vec<String>> {
+        active_jobs(&self.0)
+    }
+    pub fn job(&self, id: &str) -> Result<Job> {
+        job(&self.0, id)
+    }
+    pub fn plan(&self, id: &str) -> Result<PlanRecord> {
+        plan(&self.0, id)
+    }
+    pub fn logs(&self, id: &str, after: u64, limit: u32) -> Result<Vec<Value>> {
+        ensure!(
+            (1..=100).contains(&limit),
+            "choose 1..100 events per request"
+        );
+        logs_page(&self.0, &self.job(id)?, after, limit.into())
+    }
 }

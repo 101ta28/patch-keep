@@ -27,6 +27,20 @@ pub(crate) fn id() -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Target {
+    #[serde(rename = "wua")]
+    Wua {
+        update_id: String,
+        revision: u32,
+        source: String,
+        bundles: Vec<String>,
+    },
+    #[serde(rename = "winget")]
+    WinGet {
+        package_id: String,
+        version: String,
+        source: String,
+        scope: String,
+    },
     MockWua {
         update_id: String,
         revision: u32,
@@ -49,6 +63,12 @@ pub struct Plan {
     pub window_start: i64,
     pub window_end: i64,
     pub max_reboots: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<crate::Policy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_evidence: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_job: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +86,23 @@ pub struct Snapshot {
     pub interactive_users: Option<bool>,
     pub pending_reboot: Option<bool>,
     pub healthy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<WindowsInventory>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowsInventory {
+    pub computer_name: String,
+    pub smbios_uuid: String,
+    pub os: String,
+    pub edition: String,
+    pub display_version: String,
+    pub build: u32,
+    pub ubr: u32,
+    pub architecture: String,
+    pub free_bytes: u64,
+    pub candidates: Vec<Target>,
+    pub evidence: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +176,7 @@ pub enum Receipt {
     Unknown,
 }
 
+#[derive(Serialize, Deserialize)]
 pub(crate) struct RunnerReport {
     pub snapshot: Snapshot,
     pub receipt: Option<Receipt>,
@@ -148,6 +186,8 @@ pub(crate) struct RunnerReport {
 pub(crate) trait Transport {
     fn observe(&self, request: Option<&Request>) -> Result<Option<RunnerReport>>;
     fn submit(&self, request: &Request) -> Result<Receipt>;
+    fn release(&self, job: &Job) -> Result<()>;
+    fn authorize(&self, job: &Job, plan: PlanRecord, gate: &Attestation) -> Result<()>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +202,7 @@ pub enum State {
     PersistenceCheck,
     Completed,
     NeedsAttention,
+    AwaitingReplan,
     Cancelled,
 }
 
@@ -171,6 +212,8 @@ pub struct Attestation {
     pub actor: String,
     pub observed_at: i64,
     pub valid_until: i64,
+    #[serde(default)]
+    pub maintenance_mode: bool,
 }
 
 impl Attestation {
@@ -190,7 +233,19 @@ pub struct Job {
     pub intent: Option<Request>,
     pub reconciled: Vec<Target>,
     pub verified_boot: Option<u64>,
+    #[serde(default)]
+    pub verified_build: Option<(u32, u32)>,
+    #[serde(default)]
+    pub reboot_required_boot: Option<u64>,
+    #[serde(default)]
+    pub last_observed_at: Option<i64>,
     pub reboots: u32,
+    #[serde(default)]
+    pub install_rounds: u32,
+    #[serde(default)]
+    pub cancel_requested: bool,
+    #[serde(default)]
+    pub suspended_state: Option<State>,
     pub paused: bool,
     pub offline_since: Option<i64>,
     pub reboot_deadline: Option<i64>,
@@ -205,7 +260,9 @@ impl Job {
 #[derive(Debug, Clone, Copy)]
 pub enum Gate {
     MaintenanceReady,
+    MaintenanceModeReady,
     CommitAndRestore,
+    SavedAndRestore,
     ProtectionRestored,
 }
 

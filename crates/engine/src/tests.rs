@@ -313,3 +313,27 @@ fn planned_reboot_deadline_is_enforced_while_target_stays_online() {
     );
     assert_eq!(lab.receipts(), 2);
 }
+
+#[test]
+fn status_reader_sees_committed_records_while_manager_holds_dispatch_lock() {
+    let lab = Lab::new();
+    let job = lab.ready();
+    lab.manager()
+        .execute("CREATE TABLE endpoint(body TEXT)", [])
+        .unwrap();
+    let history = crate::History::open_managed(&lab.dir).unwrap();
+    assert_eq!(
+        history.active_jobs().unwrap(),
+        std::slice::from_ref(&job.id)
+    );
+    assert_eq!(history.job(&job.id).unwrap().state, State::Reconciling);
+    let first = history.logs(&job.id, 0, 1).unwrap();
+    let seq = first[0]["seq"].as_u64().unwrap();
+    assert!(
+        history.logs(&job.id, seq, 1).unwrap()[0]["seq"]
+            .as_u64()
+            .unwrap()
+            > seq
+    );
+    assert!(history.logs(&job.id, 0, 0).is_err());
+}

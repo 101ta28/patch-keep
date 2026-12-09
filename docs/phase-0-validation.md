@@ -52,7 +52,7 @@
 | 永続性と確認の失効（Mock） | PASS | 起動 2 で両目標が verified。保護復帰を手動確認した起動 3 で、保持ケースは pass / completed、消失ケースは fail / needs_attention。確認後に起動が変わると再確認待ち、インベントリ取得不能では inconclusive となった。 |
 | 診断コードの構文 | PASS | Windows PowerShell 5.1.26100.9818 の Parser.ParseInput で 2 本を解析し、構文エラー 0 件。SYSTEM タスクや Windows Provider の呼び出しは未実施。 |
 
-テストの再実行には README のビルドコマンドを使う。この開発環境では固定版と同じ 1.99.1 のインストール済み stable を `cargo +stable` で選んだ。2 回の CLI 操作で採取したイベント件数、Job / Plan ID、両段階の期待値と実測値は [Mock の監査記録](evidence/mock-validation.json) に保存した。異常注入の条件と合否の判定は [エンジン試験](../crates/engine/src/tests.rs) と [CLI 試験](../tests/cli.rs) で確認できる。
+テストの再実行には README のビルドコマンドを使う。この開発環境では固定版と同じ 1.99.1 のインストール済み stable を `cargo +stable` で選んだ。CLI で実行した保持・消失の 2 試験について、イベント件数、Job / Plan ID、両段階の期待値と実測値は [Mock の監査記録](evidence/mock-validation.json) に保存した。異常注入の条件と合否の判定は [エンジン試験](../crates/engine/src/tests.rs) と [CLI 試験](../tests/cli.rs) で確認できる。
 
 ## 実機へ進む条件
 

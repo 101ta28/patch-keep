@@ -26,6 +26,12 @@ pub struct Scan {
 }
 
 pub(crate) fn scan(obs: Snapshot) -> Result<Scan> {
+    if let Some(windows) = obs.windows {
+        return Ok(Scan {
+            device: obs.device,
+            candidates: windows.candidates,
+        });
+    }
     let installed = obs.installed.context("mock inventory unavailable")?;
     Ok(Scan {
         device: obs.device,

@@ -1,0 +1,16 @@
+schema_version = 1
+# These three values must be replaced for each designated test device.
+device = "DEVICE-ID-FROM-PATCHKEEP-INIT"
+computer_name = "REGISTERED-COMPUTER"
+smbios_uuid = "OUT-OF-BAND-VERIFIED-UUID"
+enable_changes = false
+
+# Set the existing default AU service ID measured on this device.
+# wua_source = "..."
+# Use a pre-installed and reviewed module from the 64-bit Windows PowerShell module directory.
+# winget_module_version = "..."
+# [[applications]]
+# id = "Vendor.Application"
+# source = "winget"
+# source_url = "https://cdn.winget.microsoft.com/cache"
+# uninstall_key = "RegisteredMachineUninstallKey"
