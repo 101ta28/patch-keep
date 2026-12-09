@@ -1,0 +1,315 @@
+use crate::provider::catalog;
+use crate::{
+    domain::{Receipt, Transport, digest, id, now},
+    store, *,
+};
+use rusqlite::{Connection, params};
+use serde_json::json;
+use std::path::PathBuf;
+
+struct Lab {
+    engine: Engine,
+    dir: PathBuf,
+    _parent: tempfile::TempDir,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("lab");
+        Engine::init(&dir).unwrap();
+        Self {
+            engine: Engine::open(&dir).unwrap(),
+            dir,
+            _parent: parent,
+        }
+    }
+    fn manager(&self) -> Connection {
+        store::connection(&self.dir.join("manager.sqlite3"), false).unwrap()
+    }
+    fn runner(&self) -> Connection {
+        store::connection(&self.dir.join("mock-runner.sqlite3"), false).unwrap()
+    }
+    fn ready(&self) -> Job {
+        let plan = self.engine.create_plan(30).unwrap();
+        self.engine
+            .approve(&plan.plan.id, &plan.digest, "reviewer")
+            .unwrap();
+        let job = self.engine.run(&plan.plan.id).unwrap();
+        self.engine
+            .confirm(
+                &job.id,
+                Gate::MaintenanceReady,
+                1,
+                "operator",
+                "administrator display",
+            )
+            .unwrap()
+    }
+    fn receipts(&self) -> i64 {
+        self.runner()
+            .query_one("SELECT count(*) FROM receipts", [], |r| r.get(0))
+            .unwrap()
+    }
+    fn save_fixture(&self, job: &Job) {
+        let mut conn = self.manager();
+        let tx = conn.transaction().unwrap();
+        store::save(&tx, job, "test_checkpoint", json!({})).unwrap();
+        tx.commit().unwrap();
+    }
+}
+
+#[test]
+fn runner_deduplicates_and_rejects_conflicting_content_and_parallel_actions() {
+    let lab = Lab::new();
+    let job = lab.ready();
+    let req = lab.engine.step(&job.id).unwrap().intent.unwrap();
+    let target = MockTarget::at(&lab.dir);
+    assert_eq!(target.submit(&req).unwrap(), Receipt::Running);
+    let mut changed = req.clone();
+    changed.valid_until -= 1;
+    assert!(target.submit(&changed).is_err()); // Same action, different digest.
+    changed.action_id = id();
+    assert!(target.submit(&changed).is_err()); // Different action, target busy.
+    target.change(MockChange::Finish).unwrap();
+    assert_eq!(target.submit(&req).unwrap(), Receipt::Succeeded);
+    assert_eq!(lab.receipts(), 1);
+}
+
+#[test]
+fn validate_request_before_acceptance_even_when_manager_sends_stale_data() {
+    let lab = Lab::new();
+    let job = lab.ready();
+    let req = lab.engine.step(&job.id).unwrap().intent.unwrap();
+    // Simulate receipt storage lost before any local result, then validate new requests at the runner itself.
+    let target = MockTarget::at(&lab.dir);
+    target.change(MockChange::ForgetReceipts).unwrap();
+    let mut invalid = req.clone();
+    invalid.protocol_version = 2;
+    assert!(target.submit(&invalid).is_err());
+    let mut invalid = req.clone();
+    invalid.device = id();
+    assert!(target.submit(&invalid).is_err());
+    let mut invalid = req.clone();
+    invalid.plan_digest = "different".into();
+    assert!(target.submit(&invalid).is_err());
+    let mut invalid = req.clone();
+    invalid.valid_until = now().unwrap();
+    assert!(target.submit(&invalid).is_err());
+    target.change(MockChange::UserPresent).unwrap();
+    assert!(target.submit(&req).is_err());
+    assert_eq!(lab.receipts(), 0);
+}
+
+#[test]
+fn intent_and_event_roll_back_together_before_any_send() {
+    let lab = Lab::new();
+    let job = lab.ready();
+    lab.manager()
+        .execute_batch(
+            "CREATE TRIGGER fail_event BEFORE INSERT ON events WHEN NEW.kind='send_intent'
+        BEGIN SELECT RAISE(ABORT,'injected audit failure'); END;",
+        )
+        .unwrap();
+    assert!(lab.engine.step(&job.id).is_err());
+    assert!(lab.engine.job(&job.id).unwrap().intent.is_none());
+    assert_eq!(lab.receipts(), 0);
+}
+
+#[test]
+fn no_receipt_after_durable_intent_is_not_retried() {
+    let lab = Lab::new();
+    let job = lab.ready();
+    lab.runner()
+        .execute_batch(
+            "CREATE TRIGGER before_receipt BEFORE INSERT ON receipts
+        BEGIN SELECT RAISE(ABORT,'injected fault before acceptance'); END;",
+        )
+        .unwrap();
+    let waiting = lab.engine.step(&job.id).unwrap();
+    assert!(waiting.intent.is_some());
+    lab.runner()
+        .execute_batch("DROP TRIGGER before_receipt")
+        .unwrap();
+    assert_eq!(
+        lab.engine.step(&job.id).unwrap().state,
+        State::NeedsAttention
+    );
+    assert_eq!(lab.receipts(), 0);
+}
+
+#[test]
+fn failed_manager_write_after_acceptance_recovers_existing_receipt() {
+    let lab = Lab::new();
+    let job = lab.ready();
+    lab.manager()
+        .execute_batch(
+            "CREATE TRIGGER after_accept BEFORE INSERT ON events WHEN NEW.kind='runner_accepted'
+        BEGIN SELECT RAISE(ABORT,'injected manager fault after acceptance'); END;",
+        )
+        .unwrap();
+    assert!(lab.engine.step(&job.id).is_err());
+    MockTarget::at(&lab.dir).change(MockChange::Finish).unwrap();
+    assert_eq!(lab.engine.step(&job.id).unwrap().state, State::Reconciling);
+    assert_eq!(lab.receipts(), 1);
+}
+
+#[test]
+fn modified_plan_with_recomputed_hash_still_needs_its_original_approval() {
+    let lab = Lab::new();
+    let job = lab.ready();
+    let mut plan = lab.engine.plan(&job.plan_id).unwrap().plan;
+    plan.window_end += 86400;
+    lab.manager()
+        .execute(
+            "UPDATE plans SET body=?,digest=? WHERE id=?",
+            params![
+                serde_json::to_string(&plan).unwrap(),
+                digest(&plan).unwrap(),
+                plan.id
+            ],
+        )
+        .unwrap();
+    assert!(lab.engine.step(&job.id).is_err());
+    assert_eq!(lab.receipts(), 0);
+}
+
+#[test]
+fn new_boot_and_expired_attestation_require_reconfirmation() {
+    let lab = Lab::new();
+    let mut job = lab.ready();
+    job.maintenance.as_mut().unwrap().valid_until = now().unwrap();
+    lab.save_fixture(&job);
+    assert_eq!(
+        lab.engine.step(&job.id).unwrap().state,
+        State::AwaitingMaintenance
+    );
+    assert!(lab.engine.cancel(&job.id, "op").is_err());
+    let target = MockTarget::at(&lab.dir);
+    target.change(MockChange::Boot).unwrap();
+    assert!(
+        lab.engine
+            .confirm(&job.id, Gate::MaintenanceReady, 1, "op", "stale")
+            .is_err()
+    );
+    assert_eq!(lab.receipts(), 0);
+}
+
+#[test]
+fn offline_timeout_preserves_unresolved_intent_and_device_reservation() {
+    let lab = Lab::new();
+    let job = lab.ready();
+    let mut waiting = lab.engine.step(&job.id).unwrap();
+    MockTarget::at(&lab.dir)
+        .change(MockChange::Disconnect)
+        .unwrap();
+    waiting.offline_since = Some(now().unwrap() - 1801);
+    lab.save_fixture(&waiting);
+    let blocked = lab.engine.step(&job.id).unwrap();
+    assert_eq!(blocked.state, State::NeedsAttention);
+    assert!(blocked.intent.is_some());
+    assert_eq!(lab.engine.active_jobs().unwrap(), vec![job.id]);
+}
+
+#[test]
+fn wrong_or_missing_runner_preserves_manager_evidence() {
+    let lab = Lab::new();
+    let job = lab.ready();
+    let other = Lab::new();
+    std::fs::copy(
+        other.dir.join("mock-runner.sqlite3"),
+        lab.dir.join("mock-runner.sqlite3"),
+    )
+    .unwrap();
+    assert!(lab.engine.inventory().is_err());
+    assert_eq!(
+        lab.engine.step(&job.id).unwrap().state,
+        State::NeedsAttention
+    );
+    assert_eq!(lab.receipts(), 0);
+
+    let lab = Lab::new();
+    let job = lab.ready();
+    std::fs::remove_file(lab.dir.join("mock-runner.sqlite3")).unwrap();
+    assert_eq!(
+        lab.engine.step(&job.id).unwrap().state,
+        State::NeedsAttention
+    );
+    assert!(!lab.dir.join("mock-runner.sqlite3").exists());
+    assert!(lab.engine.logs(&job.id).unwrap().len() >= 4);
+}
+
+#[test]
+fn unauthorized_reboot_user_unknown_and_expired_window_block_new_actions() {
+    let lab = Lab::new();
+    let job = lab.ready();
+    let req = lab.engine.step(&job.id).unwrap().intent.unwrap();
+    let mut obs = lab.engine.inventory().unwrap();
+    assert!(req.validate_start(&obs, req.valid_until).is_err());
+    assert!(req.validate_start(&obs, req.valid_from - 1).is_err());
+    obs.interactive_users = None;
+    assert!(req.validate_start(&obs, req.valid_from).is_err());
+    obs.interactive_users = Some(false);
+    obs.pending_reboot = None;
+    assert!(req.validate_start(&obs, req.valid_from).is_err());
+
+    let lab = Lab::new();
+    let job = lab.ready();
+    lab.runner()
+        .execute_batch(
+            "UPDATE host SET body=json_set(body,'$.snapshot.pending_reboot',json('true'))",
+        )
+        .unwrap();
+    assert_eq!(
+        lab.engine.step(&job.id).unwrap().state,
+        State::NeedsAttention
+    );
+    assert_eq!(lab.receipts(), 0);
+}
+
+#[test]
+fn already_installed_targets_are_verified_without_dispatch() {
+    let lab = Lab::new();
+    let job = lab.ready();
+    lab.runner()
+        .execute(
+            "UPDATE host SET body=json_set(body,'$.snapshot.installed',json(?))",
+            [serde_json::to_string(&catalog()).unwrap()],
+        )
+        .unwrap();
+    assert_eq!(
+        lab.engine.step(&job.id).unwrap().state,
+        State::AwaitingProtectionRestore
+    );
+    assert_eq!(lab.receipts(), 0);
+}
+
+#[test]
+fn init_and_schema_checks_do_not_replace_existing_data() {
+    let lab = Lab::new();
+    assert!(Engine::init(&lab.dir).is_err());
+    let job = lab.ready();
+    assert_eq!(lab.engine.job(&job.id).unwrap().state, State::Reconciling);
+    lab.runner()
+        .execute_batch("PRAGMA user_version=99")
+        .unwrap();
+    assert!(lab.engine.inventory().is_err());
+}
+
+#[test]
+fn planned_reboot_deadline_is_enforced_while_target_stays_online() {
+    let lab = Lab::new();
+    let job = lab.ready();
+    lab.engine.step(&job.id).unwrap();
+    MockTarget::at(&lab.dir).change(MockChange::Finish).unwrap();
+    lab.engine.step(&job.id).unwrap();
+    let mut reboot = lab.engine.step(&job.id).unwrap();
+    assert_eq!(reboot.state, State::Rebooting);
+    reboot.reboot_deadline = Some(now().unwrap() - 1);
+    lab.save_fixture(&reboot);
+    assert_eq!(
+        lab.engine.step(&job.id).unwrap().state,
+        State::NeedsAttention
+    );
+    assert_eq!(lab.receipts(), 2);
+}

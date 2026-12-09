@@ -1,0 +1,272 @@
+[
+  {
+    "backend": "mock",
+    "scenario": "retained",
+    "job_id": "815fa240-833f-42eb-81c5-ee718d3bdaa9",
+    "plan_id": "94c7c1bc-079a-49d7-8a86-e41ff989bc43",
+    "final_state": "completed",
+    "event_counts": {
+      "planned": 1,
+      "approved": 1,
+      "reserved": 1,
+      "maintenance_ready": 2,
+      "send_intent": 3,
+      "submit_unconfirmed": 1,
+      "offline": 1,
+      "reconnected": 1,
+      "action_reconciled": 3,
+      "runner_accepted": 2,
+      "verified": 1,
+      "commit_and_restore": 1,
+      "protection_restored": 1,
+      "persistence_verification": 1
+    },
+    "verification_events": [
+      {
+        "detail": {
+          "evidence": {
+            "expected": [
+              {
+                "provider": "mock_wua",
+                "revision": 1,
+                "source": "mock-wsus",
+                "update_id": "00000000-0000-4000-8000-000000000001"
+              },
+              {
+                "package_id": "PatchKeep.Example",
+                "provider": "mock_win_get",
+                "scope": "machine",
+                "source": "mock-catalog",
+                "version": "2.0"
+              }
+            ],
+            "observed": {
+              "boot": 2,
+              "device": "072e652a-aefc-40fd-9e84-da6bb65a6382",
+              "healthy": true,
+              "installed": [
+                {
+                  "provider": "mock_wua",
+                  "revision": 1,
+                  "source": "mock-wsus",
+                  "update_id": "00000000-0000-4000-8000-000000000001"
+                },
+                {
+                  "package_id": "PatchKeep.Example",
+                  "provider": "mock_win_get",
+                  "scope": "machine",
+                  "source": "mock-catalog",
+                  "version": "2.0"
+                }
+              ],
+              "interactive_users": false,
+              "pending_reboot": false
+            },
+            "result": "pass"
+          },
+          "from": "reconciling",
+          "to": "awaiting_protection_restore"
+        },
+        "kind": "verified",
+        "seq": 17,
+        "utc": 1796786716
+      },
+      {
+        "detail": {
+          "evidence": {
+            "actor": "mock-operator",
+            "boot": 3,
+            "device": "072e652a-aefc-40fd-9e84-da6bb65a6382",
+            "evidence_kind": "operator_attested",
+            "mode": "restore",
+            "note": "fixture observation"
+          },
+          "from": "awaiting_restored_boot",
+          "to": "persistence_check"
+        },
+        "kind": "protection_restored",
+        "seq": 19,
+        "utc": 1796786716
+      },
+      {
+        "detail": {
+          "evidence": {
+            "expected": [
+              {
+                "provider": "mock_wua",
+                "revision": 1,
+                "source": "mock-wsus",
+                "update_id": "00000000-0000-4000-8000-000000000001"
+              },
+              {
+                "package_id": "PatchKeep.Example",
+                "provider": "mock_win_get",
+                "scope": "machine",
+                "source": "mock-catalog",
+                "version": "2.0"
+              }
+            ],
+            "mode_evidence": "operator_attested",
+            "observed": {
+              "boot": 3,
+              "device": "072e652a-aefc-40fd-9e84-da6bb65a6382",
+              "healthy": true,
+              "installed": [
+                {
+                  "provider": "mock_wua",
+                  "revision": 1,
+                  "source": "mock-wsus",
+                  "update_id": "00000000-0000-4000-8000-000000000001"
+                },
+                {
+                  "package_id": "PatchKeep.Example",
+                  "provider": "mock_win_get",
+                  "scope": "machine",
+                  "source": "mock-catalog",
+                  "version": "2.0"
+                }
+              ],
+              "interactive_users": false,
+              "pending_reboot": false
+            },
+            "result": "pass",
+            "target_evidence": "mock_inventory"
+          },
+          "from": "persistence_check",
+          "to": "completed"
+        },
+        "kind": "persistence_verification",
+        "seq": 20,
+        "utc": 1796786716
+      }
+    ]
+  },
+  {
+    "backend": "mock",
+    "scenario": "restore-with-loss",
+    "job_id": "141c01db-17b0-4a3a-a627-4ca92f1dcb70",
+    "plan_id": "28c16218-4331-4f90-b336-dc1eab50c2d7",
+    "final_state": "needs_attention",
+    "event_counts": {
+      "planned": 1,
+      "approved": 1,
+      "reserved": 1,
+      "maintenance_ready": 2,
+      "send_intent": 3,
+      "submit_unconfirmed": 1,
+      "offline": 1,
+      "reconnected": 1,
+      "action_reconciled": 3,
+      "runner_accepted": 2,
+      "verified": 1,
+      "commit_and_restore": 1,
+      "protection_restored": 1,
+      "persistence_verification": 1
+    },
+    "verification_events": [
+      {
+        "detail": {
+          "evidence": {
+            "expected": [
+              {
+                "provider": "mock_wua",
+                "revision": 1,
+                "source": "mock-wsus",
+                "update_id": "00000000-0000-4000-8000-000000000001"
+              },
+              {
+                "package_id": "PatchKeep.Example",
+                "provider": "mock_win_get",
+                "scope": "machine",
+                "source": "mock-catalog",
+                "version": "2.0"
+              }
+            ],
+            "observed": {
+              "boot": 2,
+              "device": "22a2b87f-2718-4de7-8a39-c18d969d2928",
+              "healthy": true,
+              "installed": [
+                {
+                  "provider": "mock_wua",
+                  "revision": 1,
+                  "source": "mock-wsus",
+                  "update_id": "00000000-0000-4000-8000-000000000001"
+                },
+                {
+                  "package_id": "PatchKeep.Example",
+                  "provider": "mock_win_get",
+                  "scope": "machine",
+                  "source": "mock-catalog",
+                  "version": "2.0"
+                }
+              ],
+              "interactive_users": false,
+              "pending_reboot": false
+            },
+            "result": "pass"
+          },
+          "from": "reconciling",
+          "to": "awaiting_protection_restore"
+        },
+        "kind": "verified",
+        "seq": 17,
+        "utc": 1796786716
+      },
+      {
+        "detail": {
+          "evidence": {
+            "actor": "mock-operator",
+            "boot": 3,
+            "device": "22a2b87f-2718-4de7-8a39-c18d969d2928",
+            "evidence_kind": "operator_attested",
+            "mode": "restore",
+            "note": "fixture observation"
+          },
+          "from": "awaiting_restored_boot",
+          "to": "persistence_check"
+        },
+        "kind": "protection_restored",
+        "seq": 19,
+        "utc": 1796786716
+      },
+      {
+        "detail": {
+          "evidence": {
+            "expected": [
+              {
+                "provider": "mock_wua",
+                "revision": 1,
+                "source": "mock-wsus",
+                "update_id": "00000000-0000-4000-8000-000000000001"
+              },
+              {
+                "package_id": "PatchKeep.Example",
+                "provider": "mock_win_get",
+                "scope": "machine",
+                "source": "mock-catalog",
+                "version": "2.0"
+              }
+            ],
+            "mode_evidence": "operator_attested",
+            "observed": {
+              "boot": 3,
+              "device": "22a2b87f-2718-4de7-8a39-c18d969d2928",
+              "healthy": true,
+              "installed": [],
+              "interactive_users": false,
+              "pending_reboot": false
+            },
+            "result": "fail",
+            "target_evidence": "mock_inventory"
+          },
+          "from": "persistence_check",
+          "to": "needs_attention"
+        },
+        "kind": "persistence_verification",
+        "seq": 20,
+        "utc": 1796786716
+      }
+    ]
+  }
+]
