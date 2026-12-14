@@ -258,6 +258,7 @@ enum Device {
 enum Auth {
     Kerberos,
     HttpsNegotiate,
+    HttpsLocal,
 }
 
 #[derive(Subcommand, Serialize, Deserialize)]
@@ -345,6 +346,7 @@ fn dispatch(dir: &Path, cmd: Command, sid: Option<&str>) -> Result<Value> {
                 let authentication = match authentication {
                     Auth::Kerberos => Authentication::Kerberos,
                     Auth::HttpsNegotiate => Authentication::HttpsNegotiate,
+                    Auth::HttpsLocal => Authentication::HttpsLocal,
                 };
                 let ep = Endpoint {
                     name,

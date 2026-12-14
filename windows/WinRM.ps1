@@ -6,9 +6,25 @@ $session = $null
 try {
     $options = @{ ComputerName = $endpoint.host; Authentication = 'Kerberos'
         SessionOption = (New-PSSessionOption -OpenTimeout 15000 -OperationTimeout 360000) }
-    if ($endpoint.authentication -eq 'https_negotiate') {
+    if ($endpoint.authentication -in 'https_negotiate','https_local') {
         $options.UseSSL = $true
         $options.Authentication = 'Negotiate'
+        if ($endpoint.authentication -eq 'https_local') {
+            $folder = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'PatchKeep\Credentials'
+            $path = Join-Path $folder "$([guid]$endpoint.smbios_uuid).xml"
+            try {
+                $saved = Import-Clixml -LiteralPath $path
+                if ($saved.Credential -isnot [pscredential] -or
+                    $saved.ComputerName -ne $endpoint.host -or
+                    $saved.CertificateSha256 -ne $endpoint.certificate_sha256 -or
+                    !$saved.Credential.UserName.StartsWith("$($endpoint.computer_name)\", [StringComparison]::OrdinalIgnoreCase)) {
+                    throw 'Credential binding mismatch'
+                }
+                $options.Credential = $saved.Credential
+            } catch {
+                throw 'Local WinRM credential missing, unreadable or mismatched'
+            }
+        }
     }
     $session = New-PSSession @options
     $wire = $inputData.message

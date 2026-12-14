@@ -455,6 +455,30 @@ fn offline_cancellation_timeout_resumes_only_the_pending_release() {
 }
 
 #[test]
+fn local_winrm_requires_a_listener_digest_and_round_trips() {
+    let mut ep = Endpoint {
+        name: "pilot".into(),
+        computer_name: "PC1".into(),
+        host: "pc1.lab.test".into(),
+        smbios_uuid: id(),
+        runner_sha256: "aa".repeat(32),
+        authentication: Authentication::HttpsLocal,
+        certificate_sha256: None,
+    };
+    assert!(ep.validate().is_err());
+    ep.certificate_sha256 = Some("bb".repeat(20));
+    assert!(ep.validate().is_err());
+    ep.certificate_sha256 = Some("bb".repeat(32));
+    ep.validate().unwrap();
+    let value = serde_json::to_value(&ep).unwrap();
+    assert_eq!(value["authentication"], "https_local");
+    serde_json::from_value::<Endpoint>(value)
+        .unwrap()
+        .validate()
+        .unwrap();
+}
+
+#[test]
 fn fleet_migrates_existing_registration_and_rejects_aliases() {
     let parent = tempfile::tempdir().unwrap();
     let dir = parent.path().join("manager");

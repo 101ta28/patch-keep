@@ -18,6 +18,7 @@ pub(crate) const VERSION: u32 = 1;
 pub enum Authentication {
     Kerberos,
     HttpsNegotiate,
+    HttpsLocal,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,7 +54,7 @@ impl Endpoint {
         ensure!(
             match self.authentication {
                 Authentication::Kerberos => self.certificate_sha256.is_none(),
-                Authentication::HttpsNegotiate => self
+                Authentication::HttpsNegotiate | Authentication::HttpsLocal => self
                     .certificate_sha256
                     .as_deref()
                     .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())),

@@ -12,7 +12,7 @@
 ## 1. 機材と権限を確認する
 
 - 両方の PC で 64 ビットの **Windows PowerShell 5.1 を管理者として起動**します。実行時には x64 の MSVC ランタイムが必要です。足りない場合は [Microsoft の Visual C++ 再頒布可能パッケージ](https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist?view=msvc-170)の x64 版を使用します。
-- この例は AD 環境の Kerberos 認証を使います。管理プロセスを起動するアカウントで、検証 PC の FQDN に対して [WinRM のリモート操作](https://learn.microsoft.com/ja-jp/powershell/module/microsoft.powershell.core/about/about_remote_requirements)と Runner の実行が許可されていることを確認します。HTTPS 環境は[別の登録手順](phase-1-deployment.md#登録事前調査と計画)を参照してください。
+- AD のドメインアカウントには Kerberos、検証 PC のローカルアカウントには **HTTPS と Negotiate** を使います。どちらも検証 PC で [WinRM のリモート操作](https://learn.microsoft.com/ja-jp/powershell/module/microsoft.powershell.core/about/about_remote_requirements)、証明書の確認（HTTPS の場合）、Runner の実行が許可されている必要があります。管理 PC のウィンドウ A と B は同じ Windows ユーザーで開きます。
 - 管理 DB は復元対象外の固定ローカル NTFS に置きます。検証 PC は専用機を使い、資産番号、製品版、バックアップ、復旧方法、許可された作業時間を記録します。XCoveryTB のモード切替、変更の保存、復元後の確認は担当者が製品の正式手順で行います。
 - 配布物は未署名です。両 PC で `Get-ExecutionPolicy -List` を確認し、管理者と SYSTEM が同梱スクリプトを実行できる環境を用意します。実行が拒否される場合は中断してください。署名が必要な場合はビルド前に社内手順でスクリプトに署名し、同じ内容を同梱します。実行ファイルはスクリプトの内容を照合します。
 
@@ -61,6 +61,23 @@ $runnerHash
 
 両 PC に同じ Runner ハッシュが表示されることを確認します。途中でシェルを開き直した場合は `$kit`、`$runnerHash` などの変数を再設定してください。展開や初期化は繰り返しません。
 
+### 旧版で WorkgroupCannotUseKerberos が出た場合
+
+手順 4 の接続テストで止まり、まだ端末を登録していない場合は、更新した main から ZIP を作り直して両 PC の新しい場所に展開します。既存の作業フォルダーを残す場合は、以降の `$kit` も新しい展開先に合わせます。旧版の `WinRM.ps1` だけを差し替えると実行ファイルの照合に失敗します。
+
+管理 PC の旧ウィンドウ B で `Invoke-PatchKeep device list` を確認します。端末未登録で作業中のジョブがなければ、ウィンドウ A で Ctrl+C を押して管理プロセスを停止します。管理 DB を[バックアップ](phase-2-deployment.md#6-管理-pc-の再起動バックアップと復旧)して手順 3 に進み、手順 4 のウィンドウ A では次だけを実行します。`init` は繰り返しません。
+
+```powershell
+$manager = "$env:ProgramFiles\PatchKeep-Manager-Local"
+$state = "$env:ProgramFiles\PatchKeep-State"
+if ((Test-Path $manager) -or !(Test-Path $state)) { throw 'Check manager and state paths' }
+Copy-Item -LiteralPath "$kit\manager" -Destination $manager -Recurse
+$pk = "$manager\patchkeep.exe"
+& $pk --state $state daemon run
+```
+
+ウィンドウ B と以降の Console 起動でも `$manager` に同じ新しいパスを指定します。
+
 ## 3. 検証 PC で登録情報を採取する
 
 検証 PC の現地担当者が次を実行します。コンピューター名、SMBIOS UUID、既定の更新サービスの ServiceID を控えます。管理者が確認した FQDN と合わせて管理 PC 側に伝えます。
@@ -75,6 +92,23 @@ $au[0] | Select-Object Name, ServiceID, IsManaged
 ```
 
 UUID が空、全桁が 0 または F の場合は登録できません。更新サービスが想定と違う場合は配信元を確認してから進めます。
+
+### ローカルアカウントの場合のみ、検証 PC で HTTPS を確認する
+
+管理者 PowerShell で `winrm enumerate winrm/config/listener` を実行し、`Transport = HTTPS`、`Port = 5986` のリスナーを確認します。HTTP しかない場合はここで止めます。[Microsoft の構成手順](https://learn.microsoft.com/ja-jp/troubleshoot/windows-client/system-management-components/configure-winrm-for-https)に従い、管理 PC が信頼する認証局から検証 PC の DNS 名に対するサーバー認証証明書を取得して、検証 PC に HTTPS リスナーを構成してください。管理 PC からの TCP 5986 の接続が許可され、証明書の名前で検証 PC を名前解決できることが必要です。証明書の検証は無効にしません。
+
+検証 PC で次を実行し、証明書の DNS 名と末尾に表示される **64 桁の SHA-256** を管理 PC の担当者に信頼できる経路で伝えます。リスナーの `CertificateThumbprint` 自体は登録に使いません。
+
+```powershell
+$listeners = @(Get-ChildItem WSMan:\localhost\Listener | Where-Object { $_.Keys -contains 'Transport=HTTPS' })
+if ($listeners.Count -ne 1) { throw 'Expected one HTTPS listener' }
+$thumb = (Get-Item -LiteralPath ($listeners[0].PSPath + '\CertificateThumbprint')).Value
+$cert = Get-Item -LiteralPath "Cert:\LocalMachine\My\$thumb"
+$cert | Select-Object Subject, DnsNameList, NotAfter
+$sha = [Security.Cryptography.SHA256]::Create()
+try { [BitConverter]::ToString($sha.ComputeHash($cert.RawData)).Replace('-','') }
+finally { $sha.Dispose() }
+```
 
 ## 4. 管理 PC にインストールして検証 PC を登録する
 
@@ -111,16 +145,41 @@ function Invoke-PatchKeep {
     $out | Out-String | ConvertFrom-Json
 }
 $runnerHash = (Get-FileHash -LiteralPath "$kit\runner\patchkeep-runner.exe" -Algorithm SHA256).Hash
-$fqdn = Read-Host 'FQDN'
-$name = Read-Host 'COMPUTERNAME'
-$uuid = Read-Host 'SMBIOS UUID'
+$fqdn = (Read-Host 'Target DNS name (not UUID)').Trim()
+$name = (Read-Host 'Target COMPUTERNAME').Trim()
+$uuid = [guid](Read-Host 'Target SMBIOS UUID')
+```
+
+`$fqdn` は検証 PC の DNS 名（例 `pc1.example.test`）、`$name` は検証 PC の `$env:COMPUTERNAME`（例 `PC1`）です。以下の接続テストは **どちらか一方** だけを実行します。
+
+#### ローカルアカウントで接続する場合
+
+手順 3 の証明書と同じ DNS 名を使います。資格情報の画面には検証 PC の `PC1\ユーザー名` とパスワードを入力します。管理 PC のアカウントや Windows Hello の PIN は使いません。
+
+```powershell
+$authArgs = @('--authentication', 'https-local')
+$certHash = (Read-Host 'HTTPS certificate SHA-256').Trim()
+$authArgs += @('--certificate-sha256', $certHash)
+& "$kit\scripts\phase0\Test-LabWinRM.ps1" -ComputerName $fqdn -ExpectedComputerName $name -ExpectedUuid $uuid -Profile HttpsNegotiate -Credential (Get-Credential) -CertificateSha256 $certHash -SaveLocalCredential
+```
+
+接続後に端末名、UUID、リスナー証明書が一致すると、`%LOCALAPPDATA%\PatchKeep\Credentials\<SMBIOS UUID>.xml` を作成します。[Windows DPAPI](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/export-clixml?view=powershell-5.1) でパスワードを暗号化するため、管理プロセスは保存時と同じ PC、同じ Windows ユーザーで起動してください。ユーザー名などは読めるため、このファイルを共有したりログに添付したりしないでください。
+
+同じ UUID のファイルは上書きしません。パスワード変更時は管理プロセスを停止し、該当 UUID のファイルだけを保護された場所に退避して接続テストをやり直します。登録済みなら `device add` は繰り返さず、管理プロセスを再開して手順 6 で確認します。証明書やホスト名が変わった場合は登録情報の見直しも必要です。
+
+#### AD の Kerberos で接続する場合
+
+```powershell
+$authArgs = @('--authentication', 'kerberos')
 & "$kit\scripts\phase0\Test-LabWinRM.ps1" -ComputerName $fqdn -ExpectedComputerName $name -ExpectedUuid $uuid -Profile Kerberos
 ```
 
-返った `name`、`uuid` と手順 3 の値が一致したら、次で 1 回だけ登録します。
+#### 接続テストに成功した端末を登録する
+
+返った `name`、`uuid` と手順 3 の値が一致したら、同じウィンドウ B で次を 1 回だけ実行します。エラーが出た場合は登録に進みません。
 
 ```powershell
-$registration = Invoke-PatchKeep device add lab01 --host $fqdn --computer-name $name --smbios-uuid $uuid --authentication kerberos --runner-sha256 $runnerHash
+$registration = Invoke-PatchKeep device add lab01 --host $fqdn --computer-name $name --smbios-uuid $uuid @authArgs --runner-sha256 $runnerHash
 $registration.device
 Invoke-PatchKeep device list
 ```

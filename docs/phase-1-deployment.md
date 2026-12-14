@@ -46,7 +46,7 @@ pk inventory
 pk scan
 ```
 
-`<…>` は登録値に置き換える。HTTPS の場合は `--authentication https-negotiate --certificate-sha256 <SHA256>` を使う。ホスト名・UUID・Runner の内容が変わったときは、既存 Job の調査を先に行う。
+`<…>` は登録値に置き換える。管理プロセスのアカウントで HTTPS に接続する場合は `--authentication https-negotiate --certificate-sha256 <SHA256>` を使う。検証 PC のローカルアカウントを指定する場合は、[資格情報の保存と https-local での登録](phase-4-install.md#ローカルアカウントで接続する場合)に従う。ホスト名・UUID・Runner の内容が変わったときは、既存 Job の調査を先に行う。
 
 同梱の `single-device.toml` を複製し、承認予定の時間帯をタイムゾーン付き RFC 3339 で指定する。WUA を使う場合は `[windows_update]` の `enabled = true`、アプリを使う場合は `[applications]` の `packages` に次のように指定する。
 
