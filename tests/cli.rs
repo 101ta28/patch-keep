@@ -499,3 +499,200 @@ fn cancellation_after_planned_reboot_does_not_require_reauthorizing_updates() {
         2
     );
 }
+
+fn rollout() -> (Lab, String, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let lab = Lab {
+        path: dir.path().join("fleet"),
+        _dir: dir,
+        job: String::new(),
+    };
+    lab.ok(&["init"]);
+    lab.ok(&["device", "add-mock", "second"]);
+    lab.ok(&["device", "add-mock", "third"]);
+    lab.refused(&["inventory"]);
+    lab.refused(&["group", "set", "lab", "mock", "mock"]);
+    lab.ok(&["group", "set", "lab", "mock", "second", "third"]);
+    let path = lab.path.join("policy.toml");
+    let text = include_str!("../policies/single-device.toml")
+        .replace("# start_at = \"2026", "start_at = \"2020")
+        .replace("# end_at = \"2026", "end_at = \"2099")
+        .replace("enabled = false", "enabled = true");
+    std::fs::write(&path, text).unwrap();
+    let plan = lab.ok(&[
+        "plan",
+        "create",
+        "--group",
+        "lab",
+        "--policy",
+        path.to_str().unwrap(),
+    ]);
+    let id = plan["id"].as_str().unwrap();
+    let child = plan["members"][1]["plan"].as_str().unwrap();
+    lab.refused(&["run", id]);
+    lab.refused(&[
+        "plan", "approve", id, "--digest", "invalid", "--actor", "admin",
+    ]);
+    lab.ok(&[
+        "plan",
+        "approve",
+        id,
+        "--digest",
+        plan["digest"].as_str().unwrap(),
+        "--actor",
+        "admin",
+    ]);
+    lab.refused(&["run", child]);
+    lab.ok(&["group", "set", "lab", "third"]);
+    let run = lab.ok(&["run", id]);
+    lab.refused(&["run", id]);
+    let jobs = run["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["job"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(jobs.len(), 3);
+    (lab, id.to_owned(), jobs)
+}
+
+#[test]
+fn wave_approval_requires_restored_boot_and_preserves_device_limits() {
+    let (mut lab, id, jobs) = rollout();
+    let approve = ["wave", "approve", &id, "--wave", "1", "--actor", "admin"];
+    lab.refused(&approve);
+    lab.refused(&[
+        "confirm",
+        &jobs[1],
+        "administrator-ready",
+        "--boot",
+        "1",
+        "--actor",
+        "op",
+        "--note",
+        "blocked",
+    ]);
+    lab.job = jobs[0].clone();
+    lab.confirm("administrator-ready", "1");
+    lab.step("installing");
+    lab.ok(&["mock", "finish", "--device", "mock"]);
+    lab.step("reconciling");
+    lab.step("rebooting");
+    lab.ok(&["mock", "boot", "--device", "mock"]);
+    lab.step("awaiting_maintenance");
+    lab.confirm("administrator-ready", "2");
+    lab.step("awaiting_protection_restore");
+    lab.confirm("commit-and-restore", "2");
+    lab.ok(&["mock", "boot", "--device", "mock"]);
+    lab.confirm("protection-restored", "3");
+    lab.refused(&approve);
+    lab.step("completed");
+    lab.ok(&approve);
+    lab.refused(&approve);
+    for key in &jobs[1..] {
+        lab.job = key.clone();
+        lab.confirm("administrator-ready", "1");
+    }
+    lab.ok(&["group", "pause", &id, "--actor", "admin"]);
+    lab.ok(&["daemon", "run", "--once"]);
+    lab.step("reconciling");
+    lab.ok(&["group", "resume", &id, "--actor", "admin"]);
+    lab.ok(&["daemon", "run", "--once"]);
+    let report = || lab.ok(&["report", "export", &id, "--format", "json"]);
+    let progress = report();
+    assert_eq!(progress["jobs"][0]["state"], "completed");
+    for row in &progress["jobs"].as_array().unwrap()[1..] {
+        assert_eq!(row["state"], "installing");
+    }
+    let backup = lab.ok(&["backup"]);
+    assert!(lab.path.join(backup["file"].as_str().unwrap()).is_file());
+    lab.ok(&["mock", "disconnect", "--device", "second"]);
+    for name in ["second", "third"] {
+        lab.ok(&["mock", "finish", "--device", name]);
+    }
+    lab.ok(&["daemon", "run", "--once"]);
+    assert!(report()["jobs"][1]["offline_since"].is_number());
+    lab.ok(&["mock", "reconnect", "--device", "second"]);
+    lab.ok(&["daemon", "run", "--once"]);
+    lab.ok(&["daemon", "run", "--once"]);
+    let after = report();
+    let rows = after["jobs"].as_array().unwrap();
+    assert_eq!(rows.iter().filter(|j| j["state"] == "rebooting").count(), 1);
+    assert_eq!(
+        rows.iter().filter(|j| j["state"] == "reconciling").count(),
+        1
+    );
+    let csv = lab.call(&["report", "export", &id, "--format", "csv"]);
+    assert!(csv.status.success());
+    assert_eq!(String::from_utf8(csv.stdout).unwrap().lines().count(), 4);
+}
+
+#[test]
+fn pilot_failure_persists_group_stop_across_restart() {
+    let (mut lab, id, jobs) = rollout();
+    lab.job = jobs[0].clone();
+    lab.confirm("administrator-ready", "1");
+    lab.step("installing");
+    lab.ok(&["mock", "fail", "--device", "mock"]);
+    lab.ok(&["daemon", "run", "--once"]);
+    lab.refused(&["wave", "approve", &id, "--wave", "1", "--actor", "admin"]);
+    let report = lab.ok(&["report", "export", &id]);
+    assert!(report["stopped"].is_string());
+    assert_eq!(report["jobs"][0]["state"], "needs_attention");
+    for row in &report["jobs"].as_array().unwrap()[1..] {
+        assert_eq!(row["eligible"], false);
+        assert_eq!(row["install_rounds"], 0);
+    }
+}
+
+#[test]
+fn overview_preserves_rollout_identity_and_reports_failure_without_transport() {
+    let (mut lab, id, ids) = rollout();
+    let snapshot = lab.ok(&["overview"]);
+    assert_eq!(snapshot["version"], 1);
+    assert_eq!(snapshot["groups"][0], "lab");
+    assert_eq!(snapshot["devices"].as_array().unwrap().len(), 3);
+    let records = snapshot["records"].as_array().unwrap();
+    assert_eq!(records.len(), 3);
+    for r in records {
+        assert_eq!(r["rollout"], id);
+        assert_eq!(r["group_active"], true);
+        assert_eq!(r["group_complete"], false);
+        assert_eq!(r["last_wave"], 1);
+        assert_eq!(r["released"], 0);
+        assert_eq!(r["approved_by"], "admin");
+        assert_eq!(r["maintenance_allowed"], false);
+        assert_eq!(r["targets"], 1);
+        assert!(r.get("scan_evidence").is_none());
+    }
+    lab.job = ids[0].clone();
+    lab.confirm("administrator-ready", "1");
+    lab.step("installing");
+    lab.ok(&["mock", "fail", "--device", "mock"]);
+    lab.step("needs_attention");
+    lab.ok(&["mock", "disconnect", "--device", "mock"]);
+    let after = lab.ok(&["overview", "--offset", "100"]);
+    let all = after["records"].as_array().unwrap();
+    assert_eq!(all.len(), 3);
+    assert!(all.iter().all(|r| r["stop"].is_string()));
+    let pilot = all.iter().find(|r| r["job"] == ids[0]).unwrap();
+    assert_eq!(pilot["reason"], "missing or unsuccessful runner receipt");
+    assert_eq!(pilot["state"], "needs_attention");
+    assert_eq!(pilot["visible"], true);
+}
+
+#[test]
+fn completed_job_stays_in_overview_after_cli_restart() {
+    let lab = Lab::new();
+    lab.through_restore_gate();
+    lab.fault("boot");
+    lab.confirm("protection-restored", "3");
+    lab.step("completed");
+    let overview = lab.ok(&["overview"]);
+    let r = &overview["records"][0];
+    assert_eq!(r["job"], lab.job);
+    assert_eq!(r["state"], "completed");
+    assert_eq!(r["active"], false);
+    assert_eq!(r["reconciled"], 2);
+    assert_eq!(r["reboots"], 1);
+}

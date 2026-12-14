@@ -25,7 +25,10 @@ pub(crate) fn connection(path: &Path, create: bool) -> Result<Connection> {
     conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
     if !create {
         let version: u32 = conn.query_one("PRAGMA user_version", [], |row| row.get(0))?;
-        ensure!(version == 1, "unsupported database schema {version}");
+        ensure!(
+            version == 1 || (version == 2 && conn.table_exists(None, "fleet_nodes")?),
+            "unsupported database schema {version}"
+        );
     }
     Ok(conn)
 }
@@ -88,6 +91,7 @@ pub(crate) fn save(conn: &Connection, job: &Job, kind: &str, detail: Value) -> R
         params![!job.finished(), serde_json::to_string(job)?, job.id],
     )?;
     ensure!(changed == 1, "missing job");
+    crate::fleet::on_save(conn, job, kind, &detail)?;
     event(
         conn,
         &job.plan_id,
@@ -135,7 +139,7 @@ impl History {
         conn.busy_timeout(Duration::from_secs(3))?;
         let version: u32 = conn.query_one("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(
-            version == 1 && conn.table_exists(None, "endpoint")?,
+            matches!(version, 1 | 2) && conn.table_exists(None, "endpoint")?,
             "invalid managed database"
         );
         Ok(Self(conn))

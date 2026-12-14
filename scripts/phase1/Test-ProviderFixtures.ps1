@@ -6,7 +6,7 @@ $tokens=$null
 $errors=$null
 $tree=[Management.Automation.Language.Parser]::ParseInput((Get-Content -Raw -LiteralPath $ProviderFile),[ref]$tokens,[ref]$errors)
 if ($errors.Count) {throw 'Invalid Provider syntax'}
-$selected='Get-Bundles','Get-WuaTarget','Test-QuietBundle','Test-Eligible','Get-AppObservation','Search-Wua','Assert-Start','Apply-Approved'
+$selected='Get-ManualInventory','Test-Artifact','Get-InstallerVersion','Get-InstallerResult','Get-Bundles','Get-WuaTarget','Test-QuietBundle','Test-Eligible','Get-AppObservation','Search-Wua','Assert-Start','Apply-Approved'
 foreach ($f in $tree.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst]},$false)) {
     if ($f.Name -in $selected) { . ([scriptblock]::Create($f.Extent.Text)) }
 }
@@ -50,6 +50,7 @@ foreach ($field in 'boot','healthy','interactive_users','pending_reboot') {
 
 # Mock COM creation, download and install. All action counters are local variables.
 $script:downloads=0
+$script:downloadHr=0
 $script:installs=0
 $script:downloadCode=2
 $script:itemCode=2
@@ -71,7 +72,7 @@ Search-Wua $session 'fixture'
 Assert-True ($searcher.ServerSelection -eq 3 -and $searcher.ServiceID -eq 'service') 'Registered service not fixed'
 function Search-Wua {return $u}
 function New-Result($code,$itemCode) {
-    $v=[pscustomobject]@{ResultCode=$code;Item=[pscustomobject]@{ResultCode=$itemCode;HResult=0;RebootRequired=$true};RebootRequired=$true}
+    $v=[pscustomobject]@{ResultCode=$code;Item=[pscustomobject]@{ResultCode=$itemCode;HResult=$script:downloadHr;RebootRequired=$true};RebootRequired=$true}
     $v | Add-Member ScriptMethod GetUpdateResult {param($index) if ($index -ne 0) {throw 'Unexpected item'}; $this.Item}
     return $v
 }
@@ -110,6 +111,11 @@ $r.operation.target.bundles=@('unexpected:1')
 $refused=$false
 try { Apply-Approved $r } catch { $refused=$true }
 Assert-True ($refused -and $script:downloads -eq 3) 'Changed bundle downloaded'
+$r.operation.target.bundles=@()
+$message.max_download_attempts=2
+$script:downloadHr=-2147012894
+$result=Apply-Approved $r
+Assert-True ($result.download_attempts -eq 2 -and $script:downloads -eq 5 -and $script:installs -eq 2) 'Unexpected retry count or repeated install'
 # Test exact WinGet ID, source, version, machine evidence and update arguments in memory.
 $module=New-Module -Name 'Microsoft.WinGet.Client' -ScriptBlock {
     function Get-WinGetSource {param($Name) [pscustomobject]@{Name=$Name;Argument='https://fixture.invalid/catalog'}}
@@ -151,3 +157,51 @@ try {
     Assert-True $refused 'Changed package source accepted'
 } finally { Remove-Module $module }
 'PASS WUA and WinGet Provider fixtures'
+
+# No actual download or process start. Hash the local Provider fixture for the tamper check.
+$artifact=@{sha256='wrong';expected_publisher='CN=Approved'}
+Assert-True ((Test-Artifact $artifact $ProviderFile) -eq 'hash_mismatch') 'Modified artifact accepted'
+$artifact.sha256=(Get-FileHash -LiteralPath $ProviderFile -Algorithm SHA256).Hash
+function Get-AuthenticodeSignature {param($LiteralPath) $signature}
+$signature=@{Status='NotSigned'}
+Assert-True ((Test-Artifact $artifact $ProviderFile) -eq 'invalid_signature') 'Unsigned artifact accepted'
+$signature=@{Status='Valid';SignatureType='Authenticode';SignerCertificate=@{Subject='CN=Other'}}
+Assert-True ((Test-Artifact $artifact $ProviderFile) -eq 'publisher_mismatch') 'Unexpected publisher accepted'
+$definition=@{installer_type='msi';version='2.1';detect=@{product_code='fixture'};install=@{success_codes=@(0,3010);reboot_codes=@(3010,1641)}}
+Assert-True ((Get-InstallerResult $definition 3010).reboot_required) 'MSI reboot required missed'
+Assert-True ((Get-InstallerResult $definition 1641).outcome -eq 'unknown') 'Unexpected reboot accepted'
+function Get-MachineRegistration {param($app) @{DisplayVersion=$fixtureVersion;WindowsInstaller=1}}
+$fixtureVersion='2.1'
+Assert-True ((Get-InstallerVersion $definition) -eq '2.1') 'Installed version mismatch'
+$fixtureVersion='3.0'
+$refused=$false
+try {Get-InstallerVersion $definition} catch {$refused=$true}
+Assert-True $refused 'Downgrade accepted'
+$definition.installer_type='exe'
+$definition.install=@{success_codes=@(0,42);reboot_codes=@(42)}
+Assert-True ((Get-InstallerResult $definition 3010).outcome -eq 'failed') 'MSI rules applied to EXE'
+Assert-True ((Get-InstallerResult $definition 42).reboot_required) 'Vendor reboot code ignored'
+'PASS Installer Provider fixtures'
+
+function Get-CimInstance {
+    param($ClassName,$Property)
+    if ($ClassName -ne 'Win32_PnPSignedDriver') { throw 'Unexpected inventory' }
+    1..257 | ForEach-Object { @{DeviceName="GPU$_";DeviceClass='DISPLAY';DriverVersion='1.2';IsSigned=$false} }
+}
+function Get-MachineRegistration {
+    param($app)
+    switch ($app.uninstall_key) {
+        'known' { @{DisplayVersion='1.4';UninstallString='private'} }
+        'multiple' { @{DisplayVersion='1'}; @{DisplayVersion='2'} }
+        'noversion' { @{DisplayName='game'} }
+    }
+}
+Assert-True ((Get-ManualInventory).Count -eq 0) 'Manual providers enabled by default'
+$config.inventory_drivers=$true
+$config.game_clients=@('known','missing','multiple','noversion')
+$m=Get-ManualInventory
+Assert-True ($m.drivers.total -eq 257 -and $m.drivers.truncated -and $m.drivers.items.Count -eq 256) 'Driver inventory limit'
+Assert-True ($m.drivers.items[0].version -eq '1.2' -and $m.drivers.items[0].signed -eq $false) 'Driver evidence'
+Assert-True ($m.game_clients[0].version -eq '1.4' -and -not $m.game_clients[0].UninstallString) 'Game inventory'
+Assert-True (($m.game_clients.status -join ',') -eq 'detected,not_found,unknown,unknown') 'Game registration ambiguity'
+'PASS manual inventory fixtures'

@@ -1,7 +1,8 @@
-use crate::windows::{self, Endpoint, WinRm};
+use crate::Fleet;
+use crate::windows::{self, Endpoint};
 use crate::{domain::*, mock::MockTarget, store};
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
@@ -13,9 +14,10 @@ const ATTESTATION_SECONDS: i64 = 1800;
 
 /// One short management command at a time, including the gap between intent commit and send.
 pub struct Engine {
-    manager: Connection,
-    target: Box<dyn Transport>,
-    _lock: File,
+    pub(crate) device: String,
+    pub(crate) manager: Connection,
+    pub(crate) target: Box<dyn Transport>,
+    pub(crate) _lock: File,
 }
 
 impl Engine {
@@ -36,78 +38,20 @@ impl Engine {
     }
 
     pub fn open(dir: &Path) -> Result<Self> {
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .open(dir.join("manager.lock"))
-            .context("open the directory created by init")?;
-        lock.lock()?;
-        let manager = store::connection(&dir.join("manager.sqlite3"), false)?;
-        ensure!(
-            !manager.table_exists(None, "endpoint")?,
-            "managed store requires --state"
-        );
-        Ok(Self {
-            manager,
-            target: Box::new(MockTarget::at(dir)),
-            _lock: lock,
-        })
+        Fleet::open(dir, false)?.engine(None)
     }
 
     pub fn init_managed(dir: &Path) -> Result<String> {
         windows::init_manager(dir)
     }
-
-    fn managed_db(dir: &Path) -> Result<(File, Connection)> {
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .open(dir.join("manager.lock"))?;
-        lock.lock()?;
-        let db = store::connection(&dir.join("manager.sqlite3"), false)?;
-        ensure!(
-            db.table_exists(None, "endpoint")?,
-            "not a managed state directory"
-        );
-        Ok((lock, db))
-    }
     pub fn register(dir: &Path, endpoint: &Endpoint) -> Result<String> {
-        endpoint.validate()?;
-        let (_lock, db) = Self::managed_db(dir)?;
-        db.execute(
-            "INSERT INTO endpoint VALUES(1,?)",
-            [serde_json::to_string(endpoint)?],
-        )
-        .context("device already registered in this state directory")?;
-        Ok(db.query_one("SELECT device FROM registration", [], |r| r.get(0))?)
+        Fleet::open(dir, true)?.register(&endpoint.name, Some(endpoint))
     }
     pub fn devices(dir: &Path) -> Result<Vec<Value>> {
-        let (_lock, db) = Self::managed_db(dir)?;
-        let row: Option<(String, String)> = db
-            .query_row("SELECT device,body FROM registration,endpoint", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()?;
-        row.into_iter()
-            .map(|(id, body)| {
-                Ok(json!({"device":id,"endpoint":serde_json::from_str::<Endpoint>(&body)?}))
-            })
-            .collect()
+        Fleet::open(dir, true)?.devices()
     }
     pub fn open_managed(dir: &Path) -> Result<Self> {
-        let (lock, manager) = Self::managed_db(dir)?;
-        let (device, body): (String, String) = manager
-            .query_one("SELECT device,body FROM registration,endpoint", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .context("register one Windows endpoint first")?;
-        let endpoint: Endpoint = serde_json::from_str(&body)?;
-        endpoint.validate()?;
-        Ok(Self {
-            manager,
-            target: Box::new(WinRm { device, endpoint }),
-            _lock: lock,
-        })
+        Fleet::open(dir, true)?.engine(None)
     }
     pub fn validate_directory(dir: &Path) -> Result<()> {
         windows::validate_directory(dir, false)
@@ -121,10 +65,7 @@ impl Engine {
             .observe(None)?
             .context("registered device offline")?
             .snapshot;
-        let device: String =
-            self.manager
-                .query_one("SELECT device FROM registration", [], |r| r.get(0))?;
-        ensure!(obs.device == device, "registered device mismatch");
+        ensure!(obs.device == self.device, "registered device mismatch");
         Ok(obs)
     }
 
@@ -166,6 +107,14 @@ impl Engine {
         policy: crate::Policy,
         previous_job: Option<String>,
     ) -> Result<PlanRecord> {
+        let (plan, obs) = self.prepare_plan(policy, previous_job)?;
+        self.persist_plan(plan, obs)
+    }
+    pub(crate) fn prepare_plan(
+        &self,
+        policy: crate::Policy,
+        previous_job: Option<String>,
+    ) -> Result<(Plan, Snapshot)> {
         policy.validate()?;
         let (window_start, window_end) = policy.window()?;
         ensure!(now()? < window_end, "maintenance window expired");
@@ -183,7 +132,9 @@ impl Engine {
                 "WUA source was not surveyed"
             );
             ensure!(
-                policy.windows_update.enabled || !policy.applications.packages.is_empty(),
+                policy.windows_update.enabled
+                    || !policy.applications.packages.is_empty()
+                    || !policy.installers.is_empty(),
                 "enable at least one provider before planning"
             );
         }
@@ -198,26 +149,35 @@ impl Engine {
             max_reboots: policy.execution.max_reboots_per_job,
             policy: Some(policy),
             previous_job,
-            scan_evidence: obs.windows.as_ref().map(|w| w.evidence.clone()),
+            scan_evidence: obs.windows.as_ref().map(|w| {
+                // Phase 2 serialized JSON evidence with lexicographically sorted keys.
+                let mut evidence = w.evidence.clone();
+                evidence.sort_all_objects();
+                evidence
+            }),
         };
-        self.persist_plan(plan, obs)
+        Ok((plan, obs))
     }
 
     fn persist_plan(&self, plan: Plan, obs: Snapshot) -> Result<PlanRecord> {
+        let tx = crate::fleet::write(&self.manager)?;
+        let record = Self::insert_plan(&tx, plan, obs)?;
+        tx.commit()?;
+        Ok(record)
+    }
+    pub(crate) fn insert_plan(tx: &Connection, plan: Plan, obs: Snapshot) -> Result<PlanRecord> {
         let hash = digest(&plan)?;
-        let tx = self.manager.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO plans(id,body,digest) VALUES(?,?,?)",
             params![plan.id, serde_json::to_string(&plan)?, hash],
         )?;
         store::event(
-            &tx,
+            tx,
             &plan.id,
             None,
             "planned",
             json!({"inventory":obs,"digest":hash}),
         )?;
-        tx.commit()?;
         Ok(PlanRecord {
             plan,
             digest: hash,
@@ -231,7 +191,8 @@ impl Engine {
 
     pub fn approve(&self, id: &str, hash: &str, actor: &str) -> Result<()> {
         check_actor(actor)?;
-        let tx = self.manager.unchecked_transaction()?;
+        crate::fleet::standalone(&self.manager, id)?;
+        let tx = crate::fleet::write(&self.manager)?;
         let record = store::plan(&tx, id)?;
         ensure!(
             record.digest == hash && now()? < record.plan.window_end,
@@ -255,7 +216,8 @@ impl Engine {
 
     pub fn revoke(&self, id: &str, actor: &str) -> Result<()> {
         check_actor(actor)?;
-        let tx = self.manager.unchecked_transaction()?;
+        crate::fleet::standalone(&self.manager, id)?;
+        let tx = crate::fleet::write(&self.manager)?;
         let used: bool = tx.query_one(
             "SELECT EXISTS(SELECT 1 FROM jobs WHERE plan_id=?)",
             [id],
@@ -295,7 +257,16 @@ impl Engine {
     }
     pub fn run_as(&self, plan_id: &str, actor: &str) -> Result<Job> {
         check_actor(actor)?;
+        crate::fleet::standalone(&self.manager, plan_id)?;
         let record = self.plan(plan_id)?;
+        let preflight = self.preflight(&record)?;
+        let tx = crate::fleet::write(&self.manager)?;
+        let job = Self::reserve(&tx, record, preflight, actor)?;
+        tx.commit()?;
+        Ok(job)
+    }
+    pub(crate) fn preflight(&self, record: &PlanRecord) -> Result<Option<Snapshot>> {
+        ensure!(self.device == record.plan.device, "wrong device");
         ensure!(
             record.approved_by.is_some() && now()? < record.plan.window_end,
             "plan needs a current approval"
@@ -319,11 +290,20 @@ impl Engine {
         } else {
             None
         };
-        let tx = self.manager.unchecked_transaction()?;
+        Ok(preflight)
+    }
+    pub(crate) fn reserve(
+        tx: &Connection,
+        record: PlanRecord,
+        preflight: Option<Snapshot>,
+        actor: &str,
+    ) -> Result<Job> {
+        ensure!(now()? < record.plan.window_end, "expired plan");
+        let plan_id = &record.plan.id;
         let job = Job {
             id: id(),
             device: record.plan.device,
-            plan_id: plan_id.to_owned(),
+            plan_id: plan_id.clone(),
             state: State::AwaitingMaintenance,
             maintenance: None,
             protection: None,
@@ -347,18 +327,19 @@ impl Engine {
         )
         .context("cannot reserve device: check the existing job and plan")?;
         store::event(
-            &tx,
+            tx,
             plan_id,
             Some(&job.id),
             "reserved",
             json!({"device":job.device,"state":job.state,"actor":actor,"preflight":preflight}),
         )?;
-        tx.commit()?;
         Ok(job)
     }
 
     pub fn job(&self, id: &str) -> Result<Job> {
-        store::job(&self.manager, id)
+        let job = store::job(&self.manager, id)?;
+        ensure!(self.device == job.device, "wrong device");
+        Ok(job)
     }
 
     pub fn active_jobs(&self) -> Result<Vec<String>> {
@@ -370,7 +351,7 @@ impl Engine {
     }
 
     fn save(&self, job: &Job, kind: &str, evidence: Value) -> Result<()> {
-        let tx = self.manager.unchecked_transaction()?;
+        let tx = crate::fleet::write(&self.manager)?;
         store::save(&tx, job, kind, evidence)?;
         tx.commit()?;
         Ok(())
@@ -400,7 +381,23 @@ impl Engine {
             "supply a short observation"
         );
         let mut job = self.job(id)?;
-        let obs = self.inventory()?;
+        if matches!(gate, Gate::MaintenanceReady | Gate::MaintenanceModeReady) {
+            ensure!(
+                crate::fleet::eligible(&self.manager, &job)?,
+                "wave not released or group stopped"
+            );
+        }
+        let obs = match self.inventory() {
+            Ok(obs) => obs,
+            Err(err) => {
+                self.save(
+                    &job,
+                    "confirmation_unavailable",
+                    json!({"actor":actor,"reason":err.to_string()}),
+                )?;
+                return Err(err);
+            }
+        };
         ensure!(
             obs.boot == expected_boot,
             "boot changed since operator observation"
@@ -419,6 +416,10 @@ impl Engine {
         };
         let (kind, mode) = match (gate, job.state) {
             (Gate::MaintenanceReady | Gate::MaintenanceModeReady, State::AwaitingMaintenance) => {
+                ensure!(
+                    crate::fleet::eligible(&self.manager, &job)?,
+                    "wave not released or group stopped"
+                );
                 let record = self.plan(&job.plan_id)?;
                 ensure!(
                     !attestation.maintenance_mode
@@ -439,7 +440,14 @@ impl Engine {
                     "maintenance_authorization_requested",
                     json!({"boot":obs.boot,"actor":actor,"mode":mode,"note":note}),
                 )?;
-                self.target.authorize(&job, record, &attestation)?;
+                if let Err(err) = self.target.authorize(&job, record, &attestation) {
+                    self.save(
+                        &job,
+                        "authorization_failed",
+                        json!({"actor":actor,"reason":err.to_string()}),
+                    )?;
+                    return Err(err);
+                }
                 job.maintenance = Some(attestation);
                 job.state = State::Reconciling;
                 ("maintenance_ready", mode)
@@ -913,7 +921,20 @@ impl Engine {
             }
         };
         job.intent = Some(request.clone());
-        self.save(job,"send_intent",json!({"request":request,"observed":obs,"time":time,"reconnect_deadline":job.reboot_deadline}))?;
+        // Reserve capacity and persist the intent in one transaction across all workers.
+        let tx = crate::fleet::write(&self.manager)?;
+        if !crate::fleet::capacity(&tx, job, record)? {
+            *job = store::job(&tx, &job.id)?;
+            return Ok(());
+        }
+        request.validate_start(obs, now()?)?;
+        store::save(
+            &tx,
+            job,
+            "send_intent",
+            json!({"request":request,"observed":obs,"time":time,"reconnect_deadline":job.reboot_deadline}),
+        )?;
+        tx.commit()?;
         match self.target.submit(&request) {
             Ok(receipt) => self.save(
                 job,
@@ -960,6 +981,9 @@ impl Engine {
         }
         match &request.operation {
             Operation::Install { target } => {
+                if matches!(target, Target::Installer { .. }) && obs.boot != request.boot {
+                    return self.attention(job, "unexpected installer reboot", json!(obs));
+                }
                 if obs.pending_reboot != Some(true)
                     && !obs
                         .installed

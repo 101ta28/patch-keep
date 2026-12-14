@@ -1,4 +1,4 @@
-//! Single-device policy. Unknown or unsupported options fail closed.
+//! Update policy. Unknown or unsupported options fail closed.
 use crate::{Snapshot, Target};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -8,6 +8,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installers: Vec<crate::Installer>,
     pub name: String,
     pub maintenance_window: Window,
     pub execution: Limits,
@@ -28,6 +30,21 @@ pub struct Window {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel_devices: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel_downloads: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel_reboots: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pilot_devices: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wave_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_threshold: Option<u32>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_download_attempts: Option<u32>,
     pub max_reboots_per_job: u32,
     pub max_update_rounds: u32,
     pub reconnect_timeout_seconds: u32,
@@ -73,7 +90,7 @@ pub(crate) fn identifier(s: &str) -> bool {
 impl Policy {
     pub fn parse(input: &str) -> Result<Self> {
         ensure!(input.len() <= 65536, "policy exceeds 64 KiB");
-        let p: Self = toml::from_str(input).context("invalid Phase 1 policy")?;
+        let p: Self = toml::from_str(input).context("invalid policy")?;
         p.validate()?;
         Ok(p)
     }
@@ -83,9 +100,30 @@ impl Policy {
             self.schema_version == 1 && identifier(&self.name),
             "unknown policy version or invalid name"
         );
+        crate::installer::validate(&self.installers)?;
+        ensure!(
+            !self.installers.iter().any(|d| self
+                .applications
+                .packages
+                .iter()
+                .any(|p| p.id.eq_ignore_ascii_case(&d.id))),
+            "multiple providers for one application"
+        );
         let limits = &self.execution;
         ensure!(
-            limits.max_reboots_per_job <= 20
+            [
+                limits.max_parallel_devices,
+                limits.max_parallel_downloads,
+                limits.max_parallel_reboots,
+                limits.pilot_devices,
+                limits.wave_size,
+                limits.failure_threshold
+            ]
+            .into_iter()
+            .flatten()
+            .all(|n| (1..=256).contains(&n))
+                && (1..=5).contains(&limits.max_download_attempts.unwrap_or(1))
+                && limits.max_reboots_per_job <= 20
                 && (1..=100).contains(&limits.max_update_rounds)
                 && (1..=86400).contains(&limits.reconnect_timeout_seconds)
                 && limits.minimum_free_bytes > 0,
@@ -129,6 +167,7 @@ impl Policy {
 
     pub(crate) fn permits(&self, t: &Target) -> bool {
         match t {
+            Target::Installer { definition } => self.installers.contains(definition),
             Target::Wua { .. } | Target::MockWua { .. } => self.windows_update.enabled,
             Target::WinGet {
                 package_id,
@@ -173,6 +212,19 @@ impl Policy {
     pub(crate) fn resolve(&self, obs: &Snapshot, candidates: &[Target]) -> Result<Vec<Target>> {
         let mut targets = self.offered(candidates);
         let installed = obs.installed.as_ref().context("inventory unavailable")?;
+        for definition in &self.installers {
+            let target = Target::Installer {
+                definition: Box::new(definition.clone()),
+            };
+            if !targets.contains(&target) {
+                ensure!(
+                    installed.contains(&target),
+                    "installer not offered or definition mismatch: {}",
+                    definition.id
+                );
+                targets.push(target);
+            }
+        }
         for app in &self.applications.packages {
             let matches = |t: &&Target| match t {
                 Target::WinGet { package_id, .. } | Target::MockWinGet { package_id, .. } => {

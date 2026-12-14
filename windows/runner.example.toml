@@ -4,6 +4,9 @@ device = "DEVICE-ID-FROM-PATCHKEEP-INIT"
 computer_name = "REGISTERED-COMPUTER"
 smbios_uuid = "OUT-OF-BAND-VERIFIED-UUID"
 enable_changes = false
+inventory_drivers = false
+# Machine-wide uninstall registry subkey names, inventory only.
+game_clients = []
 
 # Set the existing default AU service ID measured on this device.
 # wua_source = "..."

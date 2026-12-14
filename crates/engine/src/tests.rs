@@ -453,3 +453,208 @@ fn offline_cancellation_timeout_resumes_only_the_pending_release() {
     assert_eq!(lab.engine.step(&job.id).unwrap().state, State::Cancelled);
     assert_eq!(lab.receipts(), 0);
 }
+
+#[test]
+fn fleet_migrates_existing_registration_and_rejects_aliases() {
+    let parent = tempfile::tempdir().unwrap();
+    let dir = parent.path().join("manager");
+    let first = Engine::init(&dir).unwrap();
+    let db = store::connection(&dir.join("manager.sqlite3"), false).unwrap();
+    db.execute_batch("CREATE TABLE endpoint(singleton INTEGER PRIMARY KEY,body TEXT NOT NULL)")
+        .unwrap();
+    let mut ep = Endpoint {
+        name: "pilot".into(),
+        computer_name: "PC1".into(),
+        host: "pc1.lab.test".into(),
+        smbios_uuid: id(),
+        runner_sha256: "aa".repeat(32),
+        authentication: Authentication::Kerberos,
+        certificate_sha256: None,
+    };
+    db.execute(
+        "INSERT INTO endpoint VALUES(1,?)",
+        [serde_json::to_string(&ep).unwrap()],
+    )
+    .unwrap();
+    let f = Fleet::open(&dir, true).unwrap();
+    assert_eq!(f.devices().unwrap()[0]["device"], first);
+    ep.name = "next".into();
+    ep.host = "pc2.lab.test".into();
+    ep.computer_name = "PC2".into();
+    assert!(f.register("next", Some(&ep)).is_err());
+    ep.smbios_uuid = id();
+    let second = f.register("next", Some(&ep)).unwrap();
+    assert_ne!(first, second);
+    assert!(Engine::open_managed(&dir).is_err());
+    assert_eq!(f.engine(Some("next")).unwrap().device, second);
+    assert!(Fleet::open(&dir, false).is_err());
+}
+
+#[test]
+fn concurrent_sends_obey_device_and_download_slots_and_restore_from_backup() {
+    for (max_devices, max_downloads) in [(2, 4), (4, 2)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("lab");
+        Engine::init(&dir).unwrap();
+        let f = Fleet::open(&dir, false).unwrap();
+        let mut devices = vec!["mock".to_owned()];
+        for i in 1..8 {
+            devices.push(f.register(&format!("node{i}"), None).unwrap());
+        }
+        f.set_group("all", &devices).unwrap();
+        let mut p = Policy::parse(include_str!("../../../policies/fleet.toml")).unwrap();
+        p.execution.pilot_devices = Some(8);
+        p.execution.max_parallel_devices = Some(max_devices);
+        p.execution.max_parallel_downloads = Some(max_downloads);
+        p.maintenance_window.start_at = Some("2020-01-01T00:00:00Z".into());
+        p.maintenance_window.end_at = Some("2099-01-01T00:00:00Z".into());
+        p.windows_update.enabled = true;
+        let plan = f.create("all", p).unwrap();
+        let key = plan["id"].as_str().unwrap();
+        f.approval(key, plan["digest"].as_str(), "op").unwrap();
+        f.run(key, "op").unwrap();
+        let ids = f.active_jobs().unwrap();
+        for job in &ids {
+            f.for_job(job)
+                .unwrap()
+                .confirm(job, Gate::MaintenanceReady, 1, "op", "checked")
+                .unwrap();
+        }
+        std::thread::scope(|scope| {
+            for job in &ids {
+                scope.spawn(|| {
+                    Fleet::open(&dir, false)
+                        .unwrap()
+                        .for_job(job)
+                        .unwrap()
+                        .step(job)
+                        .unwrap()
+                });
+            }
+        });
+        let report = f.report(key).unwrap();
+        let rows = report["jobs"].as_array().unwrap();
+        assert_eq!(
+            rows.iter().filter(|j| j["state"] == "installing").count(),
+            2
+        );
+        let backup = f.backup().unwrap();
+        let restored = tmp.path().join("recovered");
+        std::fs::create_dir(&restored).unwrap();
+        std::fs::copy(
+            dir.join(backup["file"].as_str().unwrap()),
+            restored.join("manager.sqlite3"),
+        )
+        .unwrap();
+        assert_eq!(
+            Fleet::open(&restored, false).unwrap().report(key).unwrap(),
+            report
+        );
+        let job = rows.iter().find(|j| j["state"] == "installing").unwrap();
+        f.mock(job["device"].as_str())
+            .unwrap()
+            .change(MockChange::Fail)
+            .unwrap();
+        let failed = job["job"].as_str().unwrap();
+        f.for_job(failed).unwrap().step(failed).unwrap();
+        assert!(f.show(key).unwrap()["stopped"].is_string());
+        assert_eq!(
+            f.for_job(failed).unwrap().job(failed).unwrap().state,
+            State::NeedsAttention
+        );
+    }
+}
+
+#[test]
+fn progress_retention_keeps_active_and_audit_events() {
+    let lab = Lab::new();
+    let job = lab.ready();
+    let db = lab.manager();
+    store::event(
+        &db,
+        &job.plan_id,
+        Some(&job.id),
+        "runner_progress",
+        json!({}),
+    )
+    .unwrap();
+    db.execute("UPDATE events SET utc=1", []).unwrap();
+    let f = Fleet::open(&lab.dir, false).unwrap();
+    assert_eq!(
+        f.archive_progress(90, "op").unwrap()["archived_progress_events"],
+        0
+    );
+    lab.engine.cancel(&job.id, "op").unwrap();
+    let result = f.archive_progress(90, "op").unwrap();
+    assert_eq!(result["archived_progress_events"], 1);
+    let copy = store::connection(&lab.dir.join(result["file"].as_str().unwrap()), false).unwrap();
+    assert!(
+        store::logs(&copy, &job)
+            .unwrap()
+            .iter()
+            .any(|v| v["kind"] == "runner_progress")
+    );
+    let logs = lab.engine.logs(&job.id).unwrap();
+    assert!(logs.iter().any(|v| v["kind"] == "approved"));
+    assert!(!logs.iter().any(|v| v["kind"] == "runner_progress"));
+}
+
+#[test]
+fn normal_wave_stops_at_failure_threshold_and_holds_next_wave() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("lab");
+    Engine::init(&dir).unwrap();
+    let f = Fleet::open(&dir, false).unwrap();
+    let mut devices = vec!["mock".to_owned()];
+    for i in 1..5 {
+        devices.push(f.register(&format!("node{i}"), None).unwrap());
+    }
+    f.set_group("all", &devices).unwrap();
+    let mut p = Policy::parse(include_str!("../../../policies/fleet.toml")).unwrap();
+    p.maintenance_window.start_at = Some("2020-01-01T00:00:00Z".into());
+    p.maintenance_window.end_at = Some("2099-01-01T00:00:00Z".into());
+    let plan = f.create("all", p).unwrap();
+    let key = plan["id"].as_str().unwrap();
+    f.approval(key, plan["digest"].as_str(), "op").unwrap();
+    f.run(key, "op").unwrap();
+    let ids = f.active_jobs().unwrap();
+    let pilot = &ids[0];
+    let engine = f.for_job(pilot).unwrap();
+    engine
+        .confirm(pilot, Gate::MaintenanceReady, 1, "op", "checked")
+        .unwrap();
+    engine.step(pilot).unwrap();
+    engine
+        .confirm(pilot, Gate::CommitAndRestore, 1, "op", "checked")
+        .unwrap();
+    f.mock(Some("mock"))
+        .unwrap()
+        .change(MockChange::Boot)
+        .unwrap();
+    engine
+        .confirm(pilot, Gate::ProtectionRestored, 2, "op", "checked")
+        .unwrap();
+    engine.step(pilot).unwrap();
+    f.control(key, Some(1), false, "op").unwrap();
+    for (n, job) in ids.iter().enumerate().take(3).skip(1) {
+        let other = f.for_job(job).unwrap();
+        other
+            .confirm(job, Gate::MaintenanceReady, 1, "op", "checked")
+            .unwrap();
+        f.mock(Some(&devices[n]))
+            .unwrap()
+            .change(MockChange::InventoryUnavailable)
+            .unwrap();
+        assert_eq!(other.step(job).unwrap().state, State::NeedsAttention);
+        assert_eq!(f.show(key).unwrap()["stopped"].is_string(), n == 2);
+    }
+    assert!(f.control(key, None, false, "op").is_err());
+    assert!(f.control(key, Some(2), false, "op").is_err());
+    assert!(
+        f.for_job(&ids[3])
+            .unwrap()
+            .confirm(&ids[3], Gate::MaintenanceReady, 1, "op", "checked")
+            .is_err()
+    );
+    assert_eq!(f.report(key).unwrap()["jobs"][4]["wave"], 2);
+}

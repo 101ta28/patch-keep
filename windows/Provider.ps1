@@ -184,6 +184,134 @@ function Get-AppObservation($app) {
         offers=$offersForMachine}
 }
 
+function Get-InstallerVersion($definition) {
+    $key = if ($definition.installer_type -eq 'msi') { $definition.detect.product_code } else { $definition.detect.uninstall_key }
+    $entries = @(Get-MachineRegistration @{uninstall_key=$key})
+    if ($entries.Count -ne 1 -or -not $entries[0].DisplayVersion -or
+        ($definition.installer_type -eq 'msi' -and $entries[0].WindowsInstaller -ne 1)) { throw 'Missing or ambiguous machine registration' }
+    $version = [string]$entries[0].DisplayVersion
+    if ($version -cne $definition.version -and [version]$version -ge [version]$definition.version) { throw 'Installer downgrade or ambiguous version' }
+    return $version
+}
+
+function Test-Artifact($artifact,$path) {
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $artifact.sha256) { return 'hash_mismatch' }
+    $sig = Get-AuthenticodeSignature -LiteralPath $path
+    if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate -or $sig.SignatureType -ne 'Authenticode') { return 'invalid_signature' }
+    if ($sig.SignerCertificate.Subject -cne $artifact.expected_publisher) { return 'publisher_mismatch' }
+    $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+    try {
+        $chain.ChainPolicy.RevocationMode = 'Online'
+        $chain.ChainPolicy.RevocationFlag = 'ExcludeRoot'
+        [void]$chain.ChainPolicy.ApplicationPolicy.Add([Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.3'))
+        if (-not $chain.Build($sig.SignerCertificate)) { return 'invalid_chain' }
+    } finally { $chain.Dispose() }
+    return 'verified'
+}
+
+function Get-InstallerResult($definition,[int]$code) {
+    $result = @{installer_code=$code;outcome='failed';reboot_required=$false}
+    if ($definition.installer_type -eq 'msi' -and $code -eq 1641) {
+        $result.error='unexpected_reboot_initiated'
+        $result.outcome='unknown'
+    } elseif ($definition.install.success_codes -contains $code -or ($definition.installer_type -eq 'msi' -and $code -eq 3010)) {
+        $result.outcome='succeeded'
+        $result.reboot_required=($definition.install.reboot_codes -contains $code)
+    } else { $result.error='installer_exit' }
+    return $result
+}
+
+function Invoke-Installer($req) {
+    # The Runner checked the full definition against the local allowlist before calling us.
+    $definition=$req.operation.target.definition
+    $artifact=$definition.artifact
+    $root=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PatchKeep'
+    if ($PSScriptRoot -ne $root -or ((Get-Item -LiteralPath $root).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid staging directory' }
+    $path=Join-Path $root ([guid]::NewGuid().ToString() + '.' + $definition.installer_type)
+    $created=$false
+    $entered=$false
+    $stage='download'
+    try {
+        for ($attempt=1; ; $attempt++) {
+            Assert-Start $req
+            $web=[Net.HttpWebRequest]::Create([uri]$artifact.url)
+            $web.AllowAutoRedirect=$false
+            $web.Timeout=120000
+            $web.ReadWriteTimeout=120000
+            try {
+                $response=$web.GetResponse()
+                break
+            } catch [Net.WebException] {
+                if ($_.Exception.Response) { $_.Exception.Response.Dispose() }
+                if ($attempt -ge $message.max_download_attempts -or
+                    $_.Exception.Status.ToString() -notin 'Timeout','ConnectFailure','NameResolutionFailure') { throw }
+                Start-Sleep -Seconds ([Math]::Pow(2,$attempt-1))
+            }
+        }
+        try {
+            if ([int]$response.StatusCode -ne 200 -or $response.ResponseUri.AbsoluteUri -cne $artifact.url) { throw 'Unexpected distribution source' }
+            $output=[IO.File]::Open($path,'CreateNew','Write','None')
+            $created=$true
+            try { $response.GetResponseStream().CopyTo($output) } finally { $output.Dispose() }
+        } finally { $response.Dispose() }
+        $stage='artifact_validation'
+        $guard=[IO.File]::Open($path,'Open','Read','Read')
+        try {
+            $check=Test-Artifact $artifact $path
+            if ($check -ne 'verified') { return @{outcome='failed';error=$check} }
+            $stage='preflight'
+            if ((Get-InstallerVersion $definition) -ceq $definition.version) { throw 'Already installed' }
+            Assert-Start $req
+            $psi=[Diagnostics.ProcessStartInfo]::new()
+            $psi.UseShellExecute=$false
+            $psi.CreateNoWindow=$true
+            $psi.WorkingDirectory=$root
+            $psi.FileName=$path
+            $psi.Arguments=$definition.install.arguments -join ' '
+            if ($definition.installer_type -eq 'msi') {
+                $psi.FileName=Join-Path ([Environment]::SystemDirectory) 'msiexec.exe'
+                $psi.Arguments='/i "' + $path + '" ' + $psi.Arguments
+            }
+            $stage='installer_execution'
+            $entered=$true
+            $process=[Diagnostics.Process]::Start($psi)
+            try {
+                $process.WaitForExit()
+                $result=Get-InstallerResult $definition $process.ExitCode
+                $result.download_attempts=$attempt
+                return $result
+            } finally { $process.Dispose() }
+        } finally { $guard.Dispose() }
+    } catch {
+        return @{outcome=$(if ($entered) {'unknown'} else {'failed'});error=$stage;download_attempts=$attempt}
+    } finally {
+        if ($created) { [IO.File]::Delete($path) }
+    }
+}
+
+# Read-only providers never populate candidates or installed update targets.
+function Get-ManualInventory {
+    $manual=@{}
+    if ($config.inventory_drivers) {
+        $drivers=@(Get-CimInstance -ClassName Win32_PnPSignedDriver -Property DeviceName,DeviceClass,DriverVersion,DriverProviderName,InfName,IsSigned |
+            Sort-Object DeviceClass,DeviceName,InfName,DriverVersion)
+        $manual.drivers=@{total=$drivers.Count;truncated=($drivers.Count -gt 256);items=@(
+            foreach ($d in ($drivers | Select-Object -First 256)) {
+                @{name=$d.DeviceName;class=$d.DeviceClass;version=$d.DriverVersion;vendor=$d.DriverProviderName;inf=$d.InfName;signed=$d.IsSigned}
+            }
+        )}
+    }
+    if ($config.game_clients.Count) {
+        $manual.game_clients=@(foreach ($key in $config.game_clients) {
+            $rows=@(Get-MachineRegistration @{uninstall_key=$key})
+            if ($rows.Count -eq 0) { @{key=$key;status='not_found'} }
+            elseif ($rows.Count -ne 1 -or -not $rows[0].DisplayVersion) { @{key=$key;status='unknown'} }
+            else { @{key=$key;status='detected';version=[string]$rows[0].DisplayVersion} }
+        })
+    }
+    return $manual
+}
+
 function Read-Inventory {
     $obs = Get-HostObservation
     if ($config.wua_source) {
@@ -209,7 +337,16 @@ function Read-Inventory {
             $obs.windows.evidence.apps += @{id=$app.id;registry_key=$app.uninstall_key;source_url=$app.source_url;installed=$v.installed.version}
         }
     }
+    foreach ($definition in $config.installers) {
+        $version=Get-InstallerVersion $definition
+        $item=[ordered]@{provider='installer';definition=$definition}
+        $obs.windows.evidence.apps += @{id=$definition.id;installed=$version;provider='installer'}
+        if ($version -ceq $definition.version) { $obs.installed += $item }
+        else { $obs.windows.candidates += $item }
+    }
+    $manual=Get-ManualInventory
     $fresh = Get-HostObservation
+    if ($manual.Count) { $fresh.windows.evidence.manual=$manual }
     if ($fresh.boot -ne $obs.boot) { throw 'Boot changed during inventory' }
     $fresh.installed = $obs.installed
     $fresh.windows.candidates = $obs.windows.candidates
@@ -224,6 +361,7 @@ function Apply-Approved($req) {
         return @{outcome='succeeded';reboot_required=$true}
     }
     $target = $req.operation.target
+    if ($target.provider -eq 'installer') { return Invoke-Installer $req }
     if ($target.provider -eq 'wua') {
         $source = (Get-WuaService).ServiceID.ToLowerInvariant()
         if ($source -ne $target.source) { throw 'Unapproved WUA service' }
@@ -236,11 +374,16 @@ function Apply-Approved($req) {
         [void]$set.Add($items[0])
         $dl = $session.CreateUpdateDownloader()
         $dl.Updates = $set
-        Assert-Start $req
-        $download = $dl.Download()
-        $part = $download.GetUpdateResult(0)
-        if ($download.ResultCode -ne 2 -or $part.ResultCode -ne 2 -or $part.HResult -ne 0) {
-            return @{outcome='failed';stage='download';result_code=[int]$part.ResultCode;hresult=$part.HResult}
+        for ($attempt=1; ; $attempt++) {
+            Assert-Start $req
+            $download = $dl.Download()
+            $part = $download.GetUpdateResult(0)
+            if ($download.ResultCode -eq 2 -and $part.ResultCode -eq 2 -and $part.HResult -eq 0) { break }
+            # Retry only a known timeout or connection failure, never an install.
+            if ($attempt -ge $message.max_download_attempts -or $part.HResult -notin -2147012894,-2147012867) {
+                return @{outcome='failed';stage='download';result_code=[int]$part.ResultCode;hresult=$part.HResult;download_attempts=$attempt}
+            }
+            Start-Sleep -Seconds ([Math]::Pow(2,$attempt-1))
         }
         $installer=$session.CreateUpdateInstaller()
         $installer.Updates=$set
@@ -251,7 +394,7 @@ function Apply-Approved($req) {
         $itemResult=$result.GetUpdateResult(0)
         $outcome=if ($result.ResultCode -eq 2 -and $itemResult.ResultCode -eq 2 -and $itemResult.HResult -eq 0) {'succeeded'} else {'failed'}
         return @{outcome=$outcome;target=$target;result_code=[int]$itemResult.ResultCode;hresult=$itemResult.HResult
-            aggregate_code=[int]$result.ResultCode;reboot_required=[bool]($result.RebootRequired -or $itemResult.RebootRequired)}
+            aggregate_code=[int]$result.ResultCode;download_attempts=$attempt;reboot_required=[bool]($result.RebootRequired -or $itemResult.RebootRequired)}
     }
     if ($target.provider -ne 'winget') { throw 'Unsupported provider' }
     Import-WinGet

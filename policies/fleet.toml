@@ -1,0 +1,29 @@
+schema_version = 1
+name = "fleet"
+
+[maintenance_window]
+# Set both RFC 3339 timestamps for the authorized test.
+# start_at = "2026-12-09T18:00:00+09:00"
+# end_at = "2026-12-09T20:00:00+09:00"
+
+[execution]
+max_parallel_devices = 3
+max_parallel_downloads = 2
+max_download_attempts = 3
+max_parallel_reboots = 1
+pilot_devices = 1
+wave_size = 3
+failure_threshold = 2
+max_reboots_per_job = 3
+max_update_rounds = 12
+reconnect_timeout_seconds = 1800
+minimum_free_bytes = 5368709120
+
+[windows_update]
+enabled = false
+
+[applications]
+packages = []
+
+[recovery]
+allow_maintenance_mode_updates = false

@@ -1,4 +1,4 @@
-//! GUI-independent single-device orchestration for Windows and isolated simulations.
+//! GUI-independent orchestration for Windows and isolated simulations.
 mod domain;
 mod engine;
 mod mock;
@@ -20,3 +20,8 @@ mod runner;
 mod windows;
 pub use runner::LocalRunner;
 pub use windows::{Authentication, Endpoint};
+
+mod fleet;
+pub use fleet::Fleet;
+mod installer;
+pub use installer::Installer;

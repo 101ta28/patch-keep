@@ -1,0 +1,26 @@
+# Append a reviewed definition to BOTH the policy and runner.toml.
+# Placeholders are intentionally invalid. Replace all of them.
+[[installers]]
+schema_version = 1
+provider = "installer"
+installer_type = "msi"
+id = "Vendor.Product"
+version = "2.0.0"
+
+[installers.detect]
+method = "msi_product_code"
+product_code = "{REPLACE-WITH-PRODUCT-GUID}"
+
+[installers.artifact]
+url = "https://vendor.example/product.msi"
+sha256 = "REPLACE-WITH-SHA256"
+require_valid_authenticode = true
+expected_publisher = "REPLACE-WITH-FULL-SUBJECT"
+
+[installers.install]
+arguments = ["/qn", "/norestart"]
+success_codes = [0, 3010]
+reboot_codes = [3010, 1641]
+
+[installers.verify]
+method = "installed_version"

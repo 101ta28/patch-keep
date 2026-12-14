@@ -91,6 +91,11 @@ pub struct MockTarget {
 }
 
 impl MockTarget {
+    pub(crate) fn named(lab: &Path, device: &str) -> Self {
+        Self {
+            path: lab.join(format!("mock-{device}.sqlite3")),
+        }
+    }
     pub fn at(lab: &Path) -> Self {
         Self {
             path: lab.join("mock-runner.sqlite3"),

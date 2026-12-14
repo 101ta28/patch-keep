@@ -92,7 +92,7 @@ pub(crate) enum Method {
     },
     Authorize {
         job_id: String,
-        record: PlanRecord,
+        record: Box<PlanRecord>,
         gate: Attestation,
     },
     Release {
@@ -323,7 +323,7 @@ impl Transport for WinRm {
             matches!(
                 self.exchange(Method::Authorize {
                     job_id: job.id.clone(),
-                    record,
+                    record: Box::new(record),
                     gate: gate.clone()
                 })?,
                 Some(Reply::Authorized)
@@ -364,12 +364,13 @@ pub(crate) fn apply(
     config: &crate::runner::RunnerConfig,
     request: &Request,
     min_free: u64,
+    max_download_attempts: u32,
     previous_reboot: bool,
 ) -> Result<Value> {
     fixed_script(
         "Provider.ps1",
         include_str!("../../../windows/Provider.ps1"),
         &json!({"command":"apply","config":config,
-        "request":request,"minimum_free_bytes":min_free,"previous_reboot":previous_reboot}),
+        "request":request,"max_download_attempts":max_download_attempts,"minimum_free_bytes":min_free,"previous_reboot":previous_reboot}),
     )
 }

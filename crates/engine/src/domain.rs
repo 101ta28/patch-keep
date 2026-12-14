@@ -27,6 +27,9 @@ pub(crate) fn id() -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Target {
+    Installer {
+        definition: Box<crate::Installer>,
+    },
     #[serde(rename = "wua")]
     Wua {
         update_id: String,

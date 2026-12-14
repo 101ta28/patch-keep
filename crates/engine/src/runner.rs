@@ -19,11 +19,17 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct RunnerConfig {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installers: Vec<crate::Installer>,
     pub device: String,
     pub computer_name: String,
     pub smbios_uuid: String,
     #[serde(default)]
     pub enable_changes: bool,
+    #[serde(default)]
+    pub inventory_drivers: bool,
+    #[serde(default)]
+    pub game_clients: Vec<String>,
     pub wua_source: Option<String>,
     pub winget_module_version: Option<String>,
     #[serde(default)]
@@ -38,6 +44,14 @@ pub struct MachinePackage {
     pub source_url: String,
 }
 
+fn valid_registration(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 200
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"{} -_.".contains(&b))
+}
+
 impl RunnerConfig {
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -47,6 +61,19 @@ impl RunnerConfig {
                 && identifier(&self.computer_name),
             "invalid local device registration"
         );
+        crate::installer::validate(&self.installers)?;
+        ensure!(self.game_clients.len() <= 32, "too many game clients");
+        for (index, key) in self.game_clients.iter().enumerate() {
+            ensure!(
+                valid_registration(key)
+                    && !matches!(key.as_str(), "." | "..")
+                    && key.trim() == key
+                    && !self.game_clients[..index]
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(key)),
+                "invalid or duplicate game client registration"
+            );
+        }
         if let Some(source) = &self.wua_source {
             ensure!(guid(source), "expected WUA default service UUID");
         }
@@ -66,11 +93,7 @@ impl RunnerConfig {
             ensure!(
                 identifier(&p.id)
                     && identifier(&p.source)
-                    && p.uninstall_key.len() <= 200
-                    && !p.uninstall_key.is_empty()
-                    && p.uninstall_key
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"{} -_.".contains(&b))
+                    && valid_registration(&p.uninstall_key)
                     && p.source_url.starts_with("https://")
                     && !p.source_url.contains(['@', '?', '#'])
                     && !self.applications[..i]
@@ -83,6 +106,7 @@ impl RunnerConfig {
     }
     fn permits(&self, target: &Target) -> bool {
         match target {
+            Target::Installer { definition } => self.installers.contains(definition),
             Target::Wua {
                 update_id,
                 revision,
@@ -559,6 +583,7 @@ impl LocalRunner {
                 &self.config,
                 &req,
                 policy.execution.minimum_free_bytes,
+                policy.execution.max_download_attempts.unwrap_or(1),
                 previous_reboot,
             )
         })();
@@ -629,7 +654,7 @@ impl LocalRunner {
             } => {
                 self.authorize(Grant {
                     job_id,
-                    record,
+                    record: *record,
                     gate,
                 })?;
                 Reply::Authorized
@@ -687,9 +712,12 @@ mod tests {
             smbios_uuid: id(),
             computer_name: "LAB-PC".into(),
             enable_changes: true,
+            inventory_drivers: false,
+            game_clients: vec![],
             wua_source: Some(id()),
             winget_module_version: None,
             applications: vec![],
+            installers: vec![],
         };
         let runner = LocalRunner {
             dir: dir.path().into(),
@@ -752,6 +780,48 @@ mod tests {
             req,
             grant,
         }
+    }
+
+    #[test]
+    fn manual_inventory_accepts_only_unique_machine_keys() {
+        let mut cfg = fixture().runner.config;
+        cfg.game_clients = vec!["Game Client".into()];
+        cfg.validate().unwrap();
+        for key in ["game client", "..", "x\\y", " bad", ""] {
+            cfg.game_clients.push(key.into());
+            assert!(cfg.validate().is_err());
+            cfg.game_clients.pop();
+        }
+    }
+
+    #[test]
+    fn installer_must_match_local_definition_at_authorization_and_enqueue() {
+        let mut f = fixture();
+        let defs = crate::Policy::parse(&crate::installer::tests::reviewed())
+            .unwrap()
+            .installers;
+        let target = Target::Installer {
+            definition: Box::new(defs[0].clone()),
+        };
+        let record = &mut f.grant.record;
+        record.plan.policy.as_mut().unwrap().installers = defs.clone();
+        record.plan.targets = vec![target.clone()];
+        record.digest = digest(&record.plan).unwrap();
+        f.req.plan_digest = record.digest.clone();
+        f.req.operation = Operation::Install { target };
+        assert!(
+            f.runner
+                .authorize(serde_json::from_value(json!(f.grant)).unwrap())
+                .is_err()
+        );
+        f.runner.config.installers = defs.clone();
+        f.runner.config.validate().unwrap();
+        f.runner.authorize(f.grant).unwrap();
+        f.runner.config.installers[0].version = "2.1.0".to_owned();
+        assert!(f.runner.enqueue(&f.req).is_err());
+        f.runner.config.installers = defs;
+        assert_eq!(f.runner.enqueue(&f.req).unwrap(), (Receipt::Running, true));
+        assert_eq!(f.runner.enqueue(&f.req).unwrap(), (Receipt::Running, false));
     }
 
     #[test]
