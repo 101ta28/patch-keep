@@ -1,21 +1,28 @@
 # PatchKeep
 
-PatchKeep は XCoveryTB で保護された Windows 11 端末の更新を管理するエンジンと CLI です。Windows 検証用の `--state` では、1 台の端末の登録、調査、計画・承認、WUA／WinGet 更新、再起動後の照合、手動での保護復帰と永続性確認を扱います。対象 PC の変更は初期設定で無効です。XCoveryTB を含む実機受入は別 PC で実施予定です。[別 PC への導入と CLI の手順](docs/phase-1-deployment.md)・[Phase 1 の試験結果](docs/phase-1-acceptance.md)・[Phase 0 の検証表](docs/phase-0-validation.md)
+PatchKeep は XCoveryTB で保護された Windows 11 端末の更新を管理するエンジン、CLI、GUI です。管理 PC で端末をグループにまとめ、先行端末の保護復帰と更新の永続性を確認してから、後続の Wave を承認できます。Windows Update、WinGet、管理者が事前に定義した MSI／EXE に対応します。初期設定では対象 PC を変更できません。XCoveryTB を含む実機試験は未実施です。
+
+- [Phase 4 の手動確認と端末調査](docs/phase-4-manual.md)・[確認待ちの画面例](docs/phase-4-manual.png)
+- [Phase 3 の PatchKeep Console を起動する](docs/phase-3-console.md)・[画面例](docs/phase-3-console.png)
+- [Phase 2 の導入・配信・復旧・実機試験](docs/phase-2-deployment.md)
+- [単一端末の導入と CLI](docs/phase-1-deployment.md)・[Phase 1 の試験結果](docs/phase-1-acceptance.md)・[Phase 0 の検証表](docs/phase-0-validation.md)
 
 実機に接続せず復旧動作を試すには、下記の `--lab` を使用します。
 
 ## ビルドと検証
 
-Rust 1.99.1 と Cargo.lock を使用します。Windows x64 では MSVC の C++ ビルドツールと Windows SDK、Linux では C コンパイラが必要です。SQLite はバイナリに組み込みます。
+Rust 1.100.1 と Cargo.lock を使用します。Windows x64 では MSVC の C++ ビルドツールと Windows SDK（fxc.exe を含む）が必要です。Linux で GUI もビルドする場合は C コンパイラ、pkg-config、Fontconfig、XCB、xkbcommon、xkbcommon-x11 の開発用パッケージを用意します。SQLite はバイナリに組み込みます。
 
 ```sh
-cargo build --locked
+cargo build --workspace --locked
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-Windows x64 の検証用 ZIP は、Windows x64 の開発環境で `cargo build --workspace --release --locked` の後、`python scripts/phase1/package.py` で作成できます。対象 PC 側では x64 の MSVC ランタイム（VCRUNTIME140.dll）を利用します。
+CLI とエンジンだけをビルドする場合は `cargo build --locked` を使います。
+
+Windows x64 の検証用 ZIP は、Windows x64 の開発環境で `cargo build --workspace --release --locked` の後、`python scripts/phase1/package.py --phase phase4` で `target/phase4/patchkeep-windows-x64.zip` を作成できます。対象 PC 側では x64 の MSVC ランタイム（VCRUNTIME140.dll）を利用します。
 
 ## Mock CLI で復旧を試す
 

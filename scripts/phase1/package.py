@@ -1,4 +1,4 @@
-"""Package a reviewed x64 build for an offline, single-device acceptance test."""
+"""Package a reviewed x64 build for an offline Windows acceptance test."""
 import argparse
 import hashlib
 import os
@@ -10,8 +10,9 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--bin-dir", type=Path, default=root / "target/release")
+parser.add_argument("--phase", choices=("phase1", "phase2", "phase3", "phase4"), default="phase1")
 args = parser.parse_args()
-output = root / "target/phase1/patchkeep-windows-x64.zip"
+output = root / "target" / args.phase / "patchkeep-windows-x64.zip"
 files = {
     **{f"manager/{s}": root / "windows" / s for s in ("State.ps1", "WinRM.ps1")},
     "runner/Provider.ps1": root / "windows/Provider.ps1",
@@ -19,7 +20,17 @@ files = {
     "setup/Register-RunnerTasks.ps1": root / "windows/Register-RunnerTasks.ps1",
     "single-device.toml": root / "policies/single-device.toml",
 }
-for folder, exe in [("manager", "patchkeep.exe"), ("runner", "patchkeep-runner.exe")]:
+if args.phase in ("phase2", "phase3", "phase4"):
+    files["fleet.toml"] = root / "policies/fleet.toml"
+    files["packages/installer.example.toml"] = root / "packages/installer.example.toml"
+
+binaries = [("manager", "patchkeep.exe"), ("runner", "patchkeep-runner.exe")]
+if args.phase == "phase4":
+    files["docs/phase-4-manual.png"] = root / "docs/phase-4-manual.png"
+if args.phase in ("phase3", "phase4"):
+    files["docs/phase-3-console.png"] = root / "docs/phase-3-console.png"
+    binaries.append(("manager", "patchkeep-console.exe"))
+for folder, exe in binaries:
     path = args.bin_dir / exe
     with path.open("rb") as binary:
         if binary.read(2) != b"MZ":
