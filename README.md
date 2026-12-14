@@ -2,6 +2,8 @@
 
 PatchKeep は XCoveryTB で保護された Windows 11 端末の更新を管理するエンジン、CLI、GUI です。管理 PC で端末をグループにまとめ、先行端末の保護復帰と更新の永続性を確認してから、後続の Wave を承認できます。Windows Update、WinGet、管理者が事前に定義した MSI／EXE に対応します。初期設定では対象 PC を変更できません。XCoveryTB を含む実機試験は未実施です。
 
+**実機で初めて試す場合は、[インストールから復元後の確認まで](docs/phase-4-install.md)を参照してください。** 管理 PC と検証 PC を 1 台ずつ用意します。更新を適用せずに接続と調査まで試せます。
+
 - [Phase 4 の手動確認と端末調査](docs/phase-4-manual.md)・[確認待ちの画面例](docs/phase-4-manual.png)
 - [Phase 3 の PatchKeep Console を起動する](docs/phase-3-console.md)・[画面例](docs/phase-3-console.png)
 - [Phase 2 の導入・配信・復旧・実機試験](docs/phase-2-deployment.md)
