@@ -1,0 +1,11 @@
+[package]
+name = "patchkeep-console"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+serde_json.workspace = true
+time = { version = "0.3", features = ["local-offset"] }
