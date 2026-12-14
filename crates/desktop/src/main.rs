@@ -580,6 +580,7 @@ fn main() {
                             "Noto Sans CJK JP"
                         }
                         .into();
+                        t.radius = px(8.);
                         t.button_primary = rgb(0x235ad6).into();
                         t.button_primary_hover = rgb(0x1949bc).into();
                         t.button_primary_active = rgb(0x163e95).into();

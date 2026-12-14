@@ -3,7 +3,7 @@ use gpui_kit::{
     assets::IconName as I,
     component::{
         Disableable, Icon, Sizable,
-        button::{Button, ButtonVariants},
+        button::{Button, ButtonCustomVariant, ButtonVariants},
         input::Input,
         scroll::ScrollableElement,
     },
@@ -39,14 +39,9 @@ fn title(t: impl Into<SharedString>) -> Div {
 fn sub(t: impl Into<SharedString>) -> Div {
     text(t, 12., SUB)
 }
-fn line() -> Div {
-    div().h(px(1.)).w_full().flex_shrink_0().bg(rgb(LINE))
-}
 fn card() -> Div {
     col()
-        .border_1()
-        .border_color(rgb(LINE))
-        .rounded_lg()
+        .rounded(px(16.))
         .bg(rgb(WHITE))
         .overflow_hidden()
         .min_h_0()
@@ -59,11 +54,10 @@ fn dot(c: u32) -> Div {
 }
 fn badge(t: &str, c: u32) -> Div {
     row()
-        .gap_1p5()
-        .px_2()
+        .px_2p5()
         .py_1()
         .flex_shrink_0()
-        .rounded_md()
+        .rounded_full()
         .bg(rgb(match c {
             GREEN => 0xe5f6ee,
             RED => 0xffebee,
@@ -71,14 +65,24 @@ fn badge(t: &str, c: u32) -> Div {
             BLUE => TINT,
             _ => 0xeff2f6,
         }))
-        .child(dot(c))
         .child(text(t.to_owned(), 12., c).font_weight(FontWeight::MEDIUM))
 }
 fn pair(k: &str, v: impl Into<SharedString>) -> Div {
+    field(k, v, false)
+}
+fn field(k: &str, v: impl Into<SharedString>, compact: bool) -> Div {
     row()
         .items_start()
-        .child(sub(k.to_owned()).w(px(90.)).flex_shrink_0())
-        .child(text(v, 13., INK).flex_1().min_w_0())
+        .child(
+            sub(k.to_owned())
+                .w(px(if compact { 58. } else { 90. }))
+                .flex_shrink_0(),
+        )
+        .child(
+            text(v, if compact { 12. } else { 13. }, INK)
+                .flex_1()
+                .min_w_0(),
+        )
 }
 fn short(id: &str) -> String {
     id.chars().take(8).collect()
@@ -147,7 +151,7 @@ fn event_name(kind: &str) -> &str {
 }
 fn target_info(t: &Value) -> Div {
     let provider = val(t, "provider");
-    let mut p = col().gap_1().p_3().rounded_md().bg(rgb(BG));
+    let mut p = col().gap_1().p_4().rounded(px(10.)).bg(rgb(BG));
     match provider {
         "wua" | "mock_wua" => {
             p = p
@@ -210,7 +214,7 @@ fn progress(r: &Value) -> Div {
     )
 }
 fn diagnostic(v: &Value) -> Div {
-    let mut d = col().gap_3();
+    let mut d = col().gap_4();
     if v["boot"].is_number() {
         d = d
             .child(title("端末の状態"))
@@ -247,12 +251,9 @@ fn diagnostic(v: &Value) -> Div {
             let manual = &w["evidence"]["manual"];
             let games = array(manual, "game_clients");
             if !games.is_empty() {
-                d = d
-                    .child(line())
-                    .child(title("ゲームクライアント"))
-                    .child(sub(
-                        "端末全体の登録情報です。更新は各製品の手順で行ってください。",
-                    ));
+                d = d.child(title("ゲームクライアント")).child(sub(
+                    "端末全体の登録情報です。更新は各製品の手順で行ってください。",
+                ));
                 for g in games {
                     let version = match val(g, "status") {
                         "detected" => val(g, "version"),
@@ -268,9 +269,7 @@ fn diagnostic(v: &Value) -> Div {
             }
             let drivers = &manual["drivers"];
             if let Some(total) = drivers["total"].as_u64() {
-                d = d
-                    .child(line())
-                    .child(title(format!("ドライバー  {total} 件")));
+                d = d.child(title(format!("ドライバー  {total} 件")));
                 if drivers["truncated"] == true {
                     d = d.child(sub("先頭の 256 件を表示しています。"));
                 }
@@ -313,7 +312,7 @@ fn diagnostic(v: &Value) -> Div {
         d = d.child(title("配信レポート"));
         for j in array(v, "jobs") {
             let (state, c) = when(j);
-            d = d.child(line()).child(
+            d = d.child(
                 row()
                     .justify_between()
                     .child(title(val(j, "name").to_owned()))
@@ -338,13 +337,19 @@ fn json_view(v: &Value) -> Div {
 }
 fn button(label: impl Into<SharedString>, a: Action, cx: &Context<Console>) -> Button {
     let label = label.into();
+    let style = ButtonCustomVariant::new(cx)
+        .color(rgb(0xbac8df).into())
+        .foreground(rgb(0x344f78).into())
+        .hover(rgb(0xe4ecfa).into())
+        .active(rgb(0xd7e5fa).into());
     Button::new(label.clone())
+        .custom(style)
         .label(label)
         .tab_stop(true)
         .on_click(cx.listener(move |s, _, w, cx| s.act(a.clone(), w, cx)))
 }
 fn actions() -> Div {
-    row().flex_wrap().gap_2()
+    row().flex_wrap().gap_2p5()
 }
 fn ask(label: &str, cmd: &[&str], cx: &Context<Console>) -> Button {
     button(label.to_owned(), Action::Ask(label.into(), args(cmd)), cx)
@@ -367,12 +372,12 @@ fn selectable(id: String, a: Action, cx: &Context<Console>) -> Stateful<Div> {
 }
 
 impl Console {
-    fn summary(&self, r: &Value, cx: &Context<Self>) -> Div {
+    fn summary(&self, r: &Value, wide: bool, cx: &Context<Self>) -> Div {
         let device = val(r, "device");
         let job = val(r, "job");
         let plan = plan_id(r);
         let ep = &self.device(r)["endpoint"];
-        let mut d = col().gap_3();
+        let mut d = col().gap_4();
         if self.page == Page::Devices {
             d = d
                 .child(pair(
@@ -416,9 +421,6 @@ impl Console {
                     ),
                 );
             }
-            if !plan.is_empty() {
-                d = d.child(line()).child(title("最近の計画"));
-            }
         }
         if self.page == Page::Plans && r["group"].is_string() {
             return d
@@ -435,20 +437,41 @@ impl Console {
             } else {
                 "単一端末".into()
             };
-            d = d
-                .child(pair("配信対象", label))
-                .child(pair("終了予定", stamp(&r["end"])))
-                .child(
-                    button("計画の内容を確認", Action::Review(plan.into()), cx)
-                        .icon(I::ClipboardList),
+            let review =
+                button("計画を確認", Action::Review(plan.into()), cx).icon(I::ClipboardList);
+            if self.page == Page::Devices {
+                d = d
+                    .child(
+                        row()
+                            .mt_1()
+                            .justify_between()
+                            .child(title("最近の計画"))
+                            .child(review.small().ghost()),
+                    )
+                    .child(pair("配信対象", label))
+                    .child(pair("終了予定", stamp(&r["end"])));
+            } else {
+                if r["group"].is_string() {
+                    d = d.child(pair("配信対象", label));
+                }
+                d = d.child(
+                    row()
+                        .justify_between()
+                        .child(col().gap_1().child(sub("終了予定")).child(text(
+                            stamp(&r["end"]),
+                            13.,
+                            INK,
+                        )))
+                        .child(review),
                 );
+            }
         }
         if job.is_empty() {
             return d;
         }
         let state = val(r, "state");
         let active = r["active"] == true;
-        let mut ops = actions();
+        let mut gates_row = None;
         if active {
             let gates: &[&str] = match state {
                 "awaiting_maintenance"
@@ -462,7 +485,7 @@ impl Console {
                 "awaiting_replan" => &["close"],
                 _ => &[],
             };
-            for (i, g) in gates.iter().enumerate() {
+            for g in gates {
                 if (*g == "maintenance-ready" && r["maintenance_allowed"] != true)
                     || (*g == "commit-and-restore" && r["maintenance_mode"] == true)
                 {
@@ -474,16 +497,17 @@ impl Console {
                     cx,
                 )
                 .disabled(r["paused"] == true);
-                ops = ops.child(if i == 0 { b.primary() } else { b });
+                let b = if gates_row.is_none() { b.primary() } else { b };
+                gates_row = Some(gates_row.unwrap_or_else(actions).child(b));
             }
         }
-        if let Some(step) = manual_step(r) {
-            d = d.child(line()).child(text(step, 13., INK)).child(ops);
-            ops = actions();
+        if let Some(step) = manual_step(r)
+            && let Some(ops) = gates_row.take()
+        {
+            d = d.child(col().mt_1().gap_3().child(text(step, 13., INK)).child(ops));
         }
         d = d
-            .child(line())
-            .child(title("ジョブの進捗"))
+            .child(title("ジョブの進捗").mt_2())
             .child(progress(r))
             .child(pair("ジョブ ID", job.to_owned()))
             .child(pair(
@@ -491,7 +515,7 @@ impl Console {
                 format!("{} 回要求  /  {} 件照合済み", r["rounds"], r["reconciled"]),
             ))
             .child(pair("再起動", format!("{} 回", r["reboots"])))
-            .child(pair("最終記録", stamp(&r["utc"])));
+            .when(!wide, |d| d.child(pair("最終記録", stamp(&r["utc"]))));
         if r["stop"].is_string() {
             d = d.child(text(format!("配信停止  ·  {}", val(r, "stop")), 13., RED));
         }
@@ -522,6 +546,9 @@ impl Console {
                 d = d.child(sub(val(r, "reason").to_string()));
             }
         }
+        if let Some(ops) = gates_row {
+            d = d.child(ops);
+        }
         let mut controls = actions()
             .child(button("イベント履歴", Action::Log(job.into()), cx).icon(I::Clock))
             .child(button("詳細", Action::Inspect(args(&["show", job])), cx))
@@ -539,13 +566,13 @@ impl Console {
                 })
                 .child(ask("取り消す", &["cancel", job], cx));
         }
-        d.child(ops).child(controls)
+        d.child(controls)
     }
     fn review_panel(&self, id: &str, r: &Value, cx: &Context<Self>) -> Div {
         let v = &self.detail;
         let hash = val(v, "digest");
         let mut d = col()
-            .gap_3()
+            .gap_4()
             .child(title("計画の確認"))
             .child(pair("計画 ID", id.to_owned()))
             .child(pair("ダイジェスト", hash.to_owned()));
@@ -555,16 +582,10 @@ impl Console {
         for (i, p) in array(v, "plans").iter().enumerate() {
             let wave = &v["members"][i]["wave"];
             let mut item = col()
-                .gap_2()
-                .child(title(format!(
-                    "{}  {}",
-                    self.name(p),
-                    if wave.is_number() {
-                        format!("Wave {wave}")
-                    } else {
-                        String::new()
-                    }
-                )))
+                .gap_3()
+                .when(wave.is_number(), |d| {
+                    d.child(title(format!("{}  ·  Wave {}", self.name(p), wave)).mt_2())
+                })
                 .child(pair("端末 ID", val(p, "device").to_owned()))
                 .child(pair("開始", stamp(&p["window_start"])))
                 .child(pair("終了", stamp(&p["window_end"])))
@@ -589,9 +610,8 @@ impl Console {
             for target in array(p, "targets") {
                 item = item.child(target_info(target));
             }
-            d = d.child(line()).child(item);
+            d = d.child(item);
         }
-        d = d.child(line());
         if !v["approved_by"].is_string() {
             d = d.child(
                 ask(
@@ -638,9 +658,8 @@ impl Console {
         }
         d
     }
-    fn panel(&self, r: &Value, cx: &Context<Self>) -> Div {
-        let (label, c) = when(r);
-        let mut content = col().p_5().gap_4().child(
+    fn panel(&self, r: &Value, compact: bool, wide: bool, cx: &Context<Self>) -> Div {
+        let content = col().p(px(if compact { 18. } else { 26. })).gap_5().child(
             row()
                 .justify_between()
                 .child(
@@ -658,35 +677,38 @@ impl Console {
                     .truncate()
                     .flex_1(),
                 )
-                .when(!(self.page == Page::Plans && r["group"].is_string()), |d| {
-                    d.child(badge(label, c))
-                }),
-        );
-        if !matches!(self.panel, Panel::Summary) {
-            content = content.child(
-                row().child(
-                    button("詳細に戻る", Action::Back, cx)
-                        .small()
-                        .ghost()
-                        .icon(I::ArrowLeft),
+                .when(
+                    !matches!(self.panel, Panel::Summary | Panel::Ask(..)),
+                    |d| {
+                        d.child(
+                            button("詳細に戻る", Action::Back, cx)
+                                .small()
+                                .ghost()
+                                .icon(I::ArrowLeft),
+                        )
+                    },
                 ),
-            );
-        }
+        );
         let body=match &self.panel{
-            Panel::Summary=>self.summary(r,cx),
-            Panel::Inspect=>diagnostic(&self.detail)
-                .child(button("取得した JSON を表示・非表示",Action::Toggle("raw".into()),cx))
-                .when(self.open.contains("raw")!=self.detail["state"].is_string(),|p|p.child(json_view(&self.detail))),
+            Panel::Summary=>self.summary(r,wide,cx),
+            Panel::Inspect=>{
+                let expanded = self.open.contains("raw") != self.detail["state"].is_string();
+                diagnostic(&self.detail)
+                    .child(button(if expanded {"JSON を閉じる"}else{"JSON を表示"},Action::Toggle("raw".into()),cx))
+                    .when(expanded,|p|p.child(json_view(&self.detail)))
+            },
             Panel::Plan(id)=>self.review_panel(id,r,cx),
             Panel::New(key,group)=>{
-                let mut p=col().gap_3().child(title("更新計画を作成"))
+                let mut p=col().gap_4().child(title("更新計画を作成"))
                     .child(pair(if *group{"グループ"}else{"端末 ID"},key.clone()))
                     .child(sub("ポリシーのファイルパス")).child(Input::new(&self.policy));
                 if self.api.lab && !group{p=p.child(sub("空欄の場合は 30 分間の模擬計画を作成します。"));}
                 p.child(button("候補を調査して計画を作成",Action::Create,cx).primary())
             }
-            Panel::Gate(job,device,gate)=>col().gap_3().child(title(gate_title(gate))).child(pair("端末 ID",device.clone()))
-                .child(pair("ジョブ ID",job.clone())).child(pair("起動 ID",self.detail["boot"].to_string()))
+            Panel::Gate(job,device,gate)=>col().gap(px(if compact {10.}else{16.}))
+                .when(!compact,|d|d.child(title("確認記録")))
+                .child(field("端末 ID",device.clone(),compact))
+                .child(field("ジョブ ID",job.clone(),compact)).child(field("起動 ID",self.detail["boot"].to_string(),compact))
                 .child(text(match gate.as_str(){
                     "protection-restored"=>"復元モードで新しく起動し、保護が有効になったことを確認してください。",
                     "commit-and-restore"|"saved-and-restore"=>"製品の正式手順で必要な保存を済ませてください。確定すると変更の許可を終了します。",
@@ -697,7 +719,7 @@ impl Console {
                 .child(Input::new(&self.note))
                 .child(button(gate_title(gate),Action::Confirm,cx).primary()),
             Panel::Ask(label,cmd)=>{
-                let mut p=col().gap_3().child(title(format!("{label} － 最終確認")))
+                let mut p=col().gap_4().child(title(format!("{label} － 最終確認")))
                     .child(text("対象と操作を確認してから確定してください。",13.,SUB));
                 let group=matches!(cmd[0].as_str(),"plan"|"run"|"wave"|"group");
                 if group{
@@ -713,8 +735,8 @@ impl Console {
                 for (i,e) in self.events.iter().enumerate().rev(){
                     let kind=val(e,"kind");
                     let color=if matches!(kind,"needs_attention"|"start_blocked"|"offline"|"catalog_changed"|"submit_unconfirmed"){RED}else{BLUE};
-                    p=p.child(line()).child(selectable(format!("event-{i}"),Action::Event(i),cx)
-                        .py_2().child(dot(color)).child(col().flex_1().child(text(event_name(kind).to_owned(),13.,INK))
+                    p=p.child(selectable(format!("event-{i}"),Action::Event(i),cx)
+                        .py_2().rounded_lg().hover(|d|d.bg(rgb(BG))).child(dot(color)).child(col().flex_1().child(text(event_name(kind).to_owned(),13.,INK))
                         .child(sub(format!("{}  ·  #{}",stamp(&e["utc"]),e["seq"])))).child(icon(I::ChevronRight,SUB)));
                     if let Some(reason)=e["detail"]["evidence"]["reason"].as_str(){p=p.child(text(reason.to_string(),13.,RED));}
                     if self.expanded==Some(i){p=p.child(json_view(&e["detail"]));}
@@ -730,14 +752,20 @@ impl Render for Console {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = w.viewport_size().width;
         let compact = width < px(990.);
-        let pad = if compact { 12. } else { 24. };
+        let pad = if compact { 16. } else { 32. };
         let pages = [
             (Page::Devices, "端末一覧", I::Monitor),
             (Page::Plans, "更新計画", I::ClipboardList),
             (Page::Jobs, "ジョブ", I::Activity),
             (Page::History, "履歴", I::Clock),
         ];
-        let heading = pages.iter().find(|p| p.0 == self.page).unwrap().1;
+        let heading = match self.page {
+            Page::Devices => "登録端末",
+            Page::Plans => "計画と承認",
+            Page::Jobs if self.manual_only => "手動確認待ち",
+            Page::Jobs => "進行中のジョブ",
+            Page::History => "終了したジョブ",
+        };
         let query = self.search.read(cx).value();
         let rows = self.rows(&query);
         if (self.selected.is_empty()
@@ -750,13 +778,11 @@ impl Render for Console {
         let current = rows.iter().find(|r| val(r, "key") == self.selected);
         let online = self.disconnected.is_empty() && !self.data.is_null();
         let mut bar = row()
-            .h(px(64.))
+            .h(px(if compact { 60. } else { 68. }))
             .flex_shrink_0()
             .px(px(pad))
             .gap(px(if compact { 12. } else { 32. }))
             .bg(rgb(WHITE))
-            .border_b_1()
-            .border_color(rgb(LINE))
             .child(
                 row()
                     .gap_2()
@@ -792,7 +818,12 @@ impl Render for Console {
             },
             if self.api.lab { AMBER } else { BLUE },
         ));
-        let mut body = col().flex_1().min_h_0().p(px(pad)).gap_4();
+        let mut body = col()
+            .flex_1()
+            .min_h_0()
+            .px(px(pad))
+            .pt(px(if compact { 16. } else { 26. }))
+            .gap(px(if compact { 14. } else { 20. }));
         let mut head = row()
             .child(text(heading, 23., INK).font_weight(FontWeight::BOLD))
             .child(text(format!("{} 件", rows.len()), 13., SUB))
@@ -826,6 +857,7 @@ impl Render for Console {
             )
             .child(
                 button("再読込", Action::Refresh, cx)
+                    .ghost()
                     .icon(I::RefreshCw)
                     .disabled(self.polling || self.busy),
             );
@@ -857,11 +889,13 @@ impl Render for Console {
             );
         }
         let wide = width >= px(1110.);
-        let mut table = card().flex_1();
+        let inset = if compact { 8. } else { 12. };
+        let row_pad = if compact { 12. } else { 16. };
+        let status_width = if compact { 112. } else { 132. };
+        let mut table = card().flex_1().p(px(inset));
         let headers = row()
-            .bg(rgb(0xf9fafc))
-            .h(px(42.))
-            .px_4()
+            .h(px(if compact { 36. } else { 42. }))
+            .px(px(row_pad))
             .flex_shrink_0()
             .child(
                 sub(if self.page == Page::Plans {
@@ -872,8 +906,13 @@ impl Render for Console {
                 .flex_1(),
             )
             .when(wide, |d| d.child(sub("最終記録").w(px(156.))))
-            .child(sub("状態").w(px(if compact { 124. } else { 148. })));
-        let mut list = col().id("records").flex_1().min_h_0().overflow_y_scroll();
+            .child(sub("状態").w(px(status_width)));
+        let mut list = col()
+            .gap_1()
+            .id("records")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
         for r in &rows {
             let key = val(r, "key");
             let active = key == self.selected;
@@ -919,11 +958,10 @@ impl Render for Console {
             };
             let entry = selectable(format!("r-{key}"), Action::Select(key.to_string()), cx)
                 .w_full()
-                .h(px(70.))
+                .h(px(if compact { 66. } else { 76. }))
                 .flex_shrink_0()
-                .px_3()
-                .border_t_1()
-                .border_color(rgb(LINE))
+                .px(px(row_pad))
+                .rounded(px(10.))
                 .bg(rgb(if active { TINT } else { WHITE }))
                 .hover(move |s| s.bg(rgb(if active { 0xe3edff } else { 0xf7f9fd })))
                 .child(
@@ -934,10 +972,10 @@ impl Render for Console {
                         .when(!compact, |d| {
                             d.child(
                                 row()
-                                    .size(px(32.))
+                                    .size(px(36.))
                                     .flex_shrink_0()
                                     .bg(rgb(if active { WHITE } else { BG }))
-                                    .rounded_md()
+                                    .rounded(px(10.))
                                     .justify_center()
                                     .child(icon(
                                         if self.page == Page::Plans {
@@ -965,15 +1003,17 @@ impl Render for Console {
                 .child(
                     row()
                         .justify_between()
-                        .w(px(if compact { 128. } else { 152. }))
-                        .child(badge(label, c))
-                        .child(icon(I::ChevronRight, if active { BLUE } else { SUB })),
+                        .w(px(status_width))
+                        .child(badge(label, c).when(active && c == BLUE, |d| d.bg(rgb(WHITE))))
+                        .when(active && !compact, |d| d.child(icon(I::ChevronRight, BLUE))),
                 );
             list = list.child(entry);
         }
         if rows.is_empty() {
             list = list.child(
                 col()
+                    .flex_1()
+                    .justify_center()
                     .p_6()
                     .gap_3()
                     .items_center()
@@ -983,26 +1023,32 @@ impl Render for Console {
                     } else if !online {
                         "管理情報を取得中"
                     } else if !query.is_empty() {
-                        "一致する端末がありません"
+                        "検索条件に一致する項目がありません"
                     } else if self.manual_only {
                         "手動確認待ちの端末はありません"
                     } else {
                         "表示する項目はありません"
                     }))
-                    .child(sub(if self.page == Page::Devices {
+                    .child(sub(if !query.is_empty() {
+                        "検索語を変えるか、検索欄を空にしてください。"
+                    } else if self.page == Page::Devices {
                         "端末の登録には管理 CLI の device add を使用します。"
                     } else if self.manual_only {
                         "通信断や一時停止中の端末は「全件に戻る」で確認できます。"
+                    } else if self.page == Page::History {
+                        "ジョブが終了すると、ここに結果が表示されます。"
                     } else {
                         "端末一覧で対象を選択し、更新計画を確認できます。"
                     })),
             );
         }
-        table = table.child(headers).child(list.overflow_y_scrollbar());
+        table = table
+            .when(!rows.is_empty(), |d| d.child(headers))
+            .child(list.overflow_y_scrollbar());
         if !matches!(self.page, Page::Devices | Page::Jobs)
             && (self.offset > 0 || self.data["more"] == true)
         {
-            table = table.child(line()).child(
+            table = table.child(
                 row()
                     .p_2()
                     .justify_between()
@@ -1018,7 +1064,7 @@ impl Render for Console {
             );
         }
         let detail = card()
-            .w(px(if compact { 340. } else { 414. }))
+            .w(px(if compact { 344. } else { 432. }))
             .flex_shrink_0()
             .child(
                 col()
@@ -1031,7 +1077,7 @@ impl Render for Console {
                     .min_h_0()
                     .overflow_y_scroll()
                     .child(if let Some(r) = current {
-                        self.panel(r, cx)
+                        self.panel(r, compact, wide, cx)
                     } else {
                         col().p_5().child(sub("一覧から項目を選択してください。"))
                     })
@@ -1040,18 +1086,15 @@ impl Render for Console {
         body = body.child(
             div()
                 .flex()
-                .gap(px(pad * 0.75))
+                .gap(px(if compact { 14. } else { 22. }))
                 .flex_1()
                 .min_h_0()
                 .child(table)
-                .child(detail),
+                .when(!rows.is_empty(), |d| d.child(detail)),
         );
         let footer = row()
             .px(px(pad))
-            .h(px(36.))
-            .bg(rgb(WHITE))
-            .border_t_1()
-            .border_color(rgb(LINE))
+            .h(px(if compact { 36. } else { 46. }))
             .flex_shrink_0()
             .child(dot(if online { GREEN } else { SUB }))
             .child(sub(if online {
@@ -1065,7 +1108,7 @@ impl Render for Console {
                     .flex_1()
                     .truncate(),
             )
-            .child(sub("自動更新  5 秒"));
+            .child(sub("5 秒ごとに再読込"));
         col()
             .size_full()
             .bg(rgb(BG))
